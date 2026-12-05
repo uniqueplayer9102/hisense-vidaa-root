@@ -1,0 +1,1 @@
+console=ttyS0,115200 rootflags=noblock_validity rootfstype=squashfs ro rootwait init=/sbin/init platform=mi BOOT_MODE=EMMC FLASH_TYPE=EMMC MW_FLOW=enable root=/dev/dm-0 root=/dev/mmcblk0p20 androidboot.vbmeta.device_state=locked androidboot.veritymode=enforcing androidboot.verifiedbootstate=green bootflag=1 otaflag=85
