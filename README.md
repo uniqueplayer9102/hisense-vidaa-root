@@ -10,7 +10,7 @@ emulation research.
 | --- | --- |
 | Model | `43A60GEVS_0010` (serial type `43A6GE`) |
 | SoC | MediaTek **MT9602** (internal platform **MStar M7332**, `arm,m7332`) |
-| CPU | ARMv7 (Cortex-A12 config string in kernel config), 4 cores, SMP |
+| CPU | 4 Cortex-A53 cores per the device tree; firmware runs in 32-bit ARM mode |
 | OS | VIDAA **U09.09**, Chromium 111 browser, API 3.0.1 |
 | Firmware | `V0000.09.09A.P0930` |
 | Region | `EU_A` / `CZE` |
@@ -60,15 +60,39 @@ An alternative documented path on this SoC family is the opkg IPK install
 5. Carve partitions with `scripts/carve-parts.sh` and enter the userland with
    `scripts/chroottest.sh` (qemu-arm + binfmt in WSL).
 
-## Emulation notes
+## Emulation
 
-- The kernel is a uImage (p5/p6), DTB on p9 (`arm,m7332`), rootfs is a Squashfs
-  (lzo) on p19/p20, root mounted through dm-verity (`/dev/dm-0`,
-  `verifiedbootstate=green`).
-- Full system emulation is hard: QEMU has no M7332 machine and the vendor
-  drivers (`kdrv_*`, `mstar_fbdev`) do not exist there.
-- Practical route: run the extracted userland under `qemu-arm` (this repo's
-  chroot helper) - the TV's own bash and vendor binaries execute fine.
+### Full-system kernel (not possible from the dump alone)
+
+The stock kernel is 32-bit ARM, built only for the MStar platform
+(`CONFIG_ARCH_MSTAR=y`, `CONFIG_MSTAR_M7332=y`, no `ARCH_VIRT`/`MULTI_V7`), and
+there is no QEMU machine model for M7332. Boot attempts on `virt`, `vexpress`,
+`realview` (32-bit) and `virt` aarch64 all produced no kernel output. Booting
+the stock kernel would need its source (Hisense has not provided it) rebuilt
+for a QEMU-supported machine, or a custom M7332 QEMU model. Scripts:
+`scripts/kernel-boot-attempt.sh`, `scripts/kernel-a64-attempt.sh`.
+
+### Userland emulator (works)
+
+`scripts/tvemu-setup.sh` assembles a full VIDAA chroot in WSL from the eMMC
+image: every partition is attached with loop devices at its native mountpoint
+(`/usr/local`, `/opt`, `/config`, `/var/local`, ...), the TV's own busybox
+applets and ~410 vendor shared libraries are linked in, and the real
+`/etc/init.d/rcS` + `/etc/rc.d/rc.local` boot chain runs. It reaches
+`signal systemserver ready`, starts `boot_animation`, and launches the vendor
+services (which stop at missing `libmdroid.so` — a library that isn't on the
+TV image either).
+
+Prerequisites: WSL Ubuntu with `qemu-user-static`/binfmt, the eMMC dump on
+`G:\tvdump`, and root in WSL:
+
+```sh
+sudo sh /mnt/g/tvdump/tvemu-setup.sh
+```
+
+The TV's own Node.js 20.9.0 runtime (`phoenix`) also runs under qemu-arm in
+this chroot — see `scripts/phoenix-test.sh`. This gives a real environment for
+running VIDAA's JS services without the TV.
 
 ## Damage control / teardown
 

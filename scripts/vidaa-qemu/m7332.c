@@ -1,0 +1,266 @@
+/*
+ * Early boot board model for the MediaTek MT9602 / MStar M7332.
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include <libfdt.h>
+#include "qapi/error.h"
+#include "qemu/bswap.h"
+#include "qemu/error-report.h"
+#include "qemu/units.h"
+#include "hw/arm/boot.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/char/serial-mm.h"
+#include "hw/intc/arm_gic.h"
+#include "hw/loader.h"
+#include "hw/misc/unimp.h"
+#include "hw/qdev-properties.h"
+#include "hw/timer/a9gtimer.h"
+#include "hw/timer/arm_mptimer.h"
+#include "migration/vmstate.h"
+#include "system/address-spaces.h"
+#include "system/device_tree.h"
+#include "system/system.h"
+#include "target/arm/cpu.h"
+
+#define TYPE_M7332_MACHINE MACHINE_TYPE_NAME("m7332")
+OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
+
+#define M7332_RAM_BASE      0x20200000
+#define M7332_RAM_SIZE      (500 * MiB)
+#define M7332_ATAGS_OFFSET  0x100
+#define M7332_DTB           0x23000000
+#define M7332_CMDLINE_SIZE  1024
+#define M7332_GIC_DIST      0x16001000
+#define M7332_GIC_CPU       0x16002000
+#define M7332_GIC_IRQS      384
+#define M7332_GLOBAL_TIMER  0x16000200
+#define M7332_PRIVATE_TIMER 0x16000600
+#define M7332_RIU_BASE      0x1f000000
+#define M7332_RIU_SIZE      (16 * MiB)
+#define M7332_UART0         0x1f201300
+#define M7332_UART_CLOCK    123000000
+
+static const struct {
+    uint32_t base;
+    uint32_t size;
+} m7332_dram[] = {
+    { M7332_RAM_BASE, M7332_RAM_SIZE },
+    { 0x4dc00000, 138 * MiB },
+    { 0xb2a00000, 726 * MiB },
+};
+
+struct M7332Machine {
+    MachineState parent_obj;
+    struct arm_boot_info boot_info;
+    MemoryRegion extra_ram[ARRAY_SIZE(m7332_dram) - 1];
+};
+
+static void m7332_load_atags(const MachineState *machine)
+{
+    const char *options = machine->kernel_cmdline;
+    g_autofree char *cmdline = g_strdup_printf(
+        "LX_MEM=0x%x LX_MEM2=0x%x,0x%x LX_MEM3=0x%x,0x%x %s",
+        m7332_dram[0].size, m7332_dram[1].base, m7332_dram[1].size,
+        m7332_dram[2].base, m7332_dram[2].size,
+        options && *options ? options : "console=ttyS0,115200 earlycon");
+    uint32_t tags[5 + 4 * ARRAY_SIZE(m7332_dram) + 2 +
+                  M7332_CMDLINE_SIZE / 4 + 2] = {
+        cpu_to_le32(5), cpu_to_le32(0x54410001), /* ATAG_CORE */
+        cpu_to_le32(1), cpu_to_le32(4096), cpu_to_le32(0xff),
+    };
+    size_t length = strlen(cmdline) + 1;
+    size_t words = DIV_ROUND_UP(length, 4);
+    size_t pos = 5;
+    unsigned i;
+
+    if (length > M7332_CMDLINE_SIZE) {
+        error_report("m7332 boot arguments exceed %d bytes", M7332_CMDLINE_SIZE);
+        exit(EXIT_FAILURE);
+    }
+
+    /* This vendor kernel reads legacy tags even when r2 points to a DTB. */
+    for (i = 0; i < ARRAY_SIZE(m7332_dram); i++) {
+        tags[pos++] = cpu_to_le32(4);
+        tags[pos++] = cpu_to_le32(0x54410002); /* ATAG_MEM */
+        tags[pos++] = cpu_to_le32(m7332_dram[i].size);
+        tags[pos++] = cpu_to_le32(m7332_dram[i].base);
+    }
+    tags[pos++] = cpu_to_le32(words + 2);
+    tags[pos++] = cpu_to_le32(0x54410009); /* ATAG_CMDLINE */
+    memcpy(&tags[pos], cmdline, length);
+    pos += words + 2; /* Includes the zero ATAG_NONE terminator. */
+    rom_add_blob_fixed("m7332.atags", tags, pos * sizeof(tags[0]),
+                       M7332_RAM_BASE + M7332_ATAGS_OFFSET);
+}
+
+static void m7332_fixup_dtb(const struct arm_boot_info *info, void *fdt)
+{
+    static const char uart_compatible[] = "mstar8250-uart\0ns16550a";
+    unsigned i;
+
+    /* The ARM loader replaced the original memory nodes with the first bank. */
+    for (i = 1; i < ARRAY_SIZE(m7332_dram); i++) {
+        g_autofree char *node = g_strdup_printf("/memory@%x", m7332_dram[i].base);
+
+        qemu_fdt_add_subnode(fdt, node);
+        qemu_fdt_setprop_string(fdt, node, "device_type", "memory");
+        qemu_fdt_setprop_sized_cells(fdt, node, "reg",
+                                    2, (uint64_t)m7332_dram[i].base,
+                                    2, (uint64_t)m7332_dram[i].size);
+    }
+
+    /* Advertise the RIU stride so Linux's DT earlycon matches the UART. */
+    qemu_fdt_setprop(fdt, "/uart0", "compatible", uart_compatible,
+                     sizeof(uart_compatible));
+    qemu_fdt_setprop_sized_cells(fdt, "/uart0", "reg",
+                                2, (uint64_t)M7332_UART0, 2, (uint64_t)64);
+    qemu_fdt_setprop_cell(fdt, "/uart0", "reg-shift", 3);
+    qemu_fdt_setprop_cell(fdt, "/uart0", "reg-io-width", 4);
+    qemu_fdt_setprop_cell(fdt, "/uart0", "clock-frequency", M7332_UART_CLOCK);
+    qemu_fdt_setprop_string(fdt, "/chosen", "stdout-path", "/uart0:115200n8");
+    /* The eMMC DTB partition is padded.  QEMU grows that allocation again;
+     * Linux CRCs fdt_totalsize before expanding its early section mappings.
+     * Publish the actual tree size, not megabytes of partition padding.
+     */
+    if (fdt_pack(fdt) < 0) {
+        error_report("m7332 could not pack the boot device tree");
+        exit(EXIT_FAILURE);
+    }
+}
+
+static SysBusDevice *m7332_create_timer(const char *type, unsigned cpus,
+                                        hwaddr address)
+{
+    DeviceState *dev = qdev_new(type);
+    SysBusDevice *bus = SYS_BUS_DEVICE(dev);
+
+    qdev_prop_set_uint32(dev, "num-cpu", cpus);
+    sysbus_realize_and_unref(bus, &error_fatal);
+    sysbus_mmio_map(bus, 0, address);
+    return bus;
+}
+
+static void m7332_init(MachineState *machine)
+{
+    M7332Machine *s = M7332_MACHINE(machine);
+    MemoryRegion *memory = get_system_memory();
+    unsigned cpus = machine->smp.cpus;
+    DeviceState *gic;
+    SysBusDevice *gic_bus, *global_timer, *private_timer;
+    unsigned i;
+
+    if (!machine->kernel_filename || !machine->dtb) {
+        error_report("m7332 requires -kernel with the TV uImage and -dtb with its device tree");
+        exit(EXIT_FAILURE);
+    }
+    if (machine->ram_size != M7332_RAM_SIZE) {
+        error_report("m7332 models the 500 MiB primary DRAM bank; use -m 500M");
+        exit(EXIT_FAILURE);
+    }
+
+    memory_region_add_subregion(memory, M7332_RAM_BASE, machine->ram);
+    for (i = 1; i < ARRAY_SIZE(m7332_dram); i++) {
+        g_autofree char *name = g_strdup_printf("m7332.dram.%u", i);
+        MemoryRegion *bank = &s->extra_ram[i - 1];
+
+        /* MachineState is an Object, not a DeviceState.  The migrating RAM
+         * initializer casts its owner to DeviceState; register board-owned
+         * RAM globally instead, just like the machine's primary RAM.
+         */
+        memory_region_init_ram_nomigrate(bank, OBJECT(machine), name,
+                                         m7332_dram[i].size, &error_fatal);
+        vmstate_register_ram_global(bank);
+        memory_region_add_subregion(memory, m7332_dram[i].base, bank);
+    }
+    create_unimplemented_device("m7332.riu", M7332_RIU_BASE, M7332_RIU_SIZE);
+
+    for (i = 0; i < cpus; i++) {
+        Object *cpu = object_new(machine->cpu_type);
+
+        object_property_set_bool(cpu, "has_el2", false, &error_fatal);
+        object_property_set_int(cpu, "mp-affinity", i, &error_fatal);
+        qdev_realize(DEVICE(cpu), NULL, &error_fatal);
+        object_unref(cpu);
+    }
+
+    gic = qdev_new(TYPE_ARM_GIC);
+    qdev_prop_set_uint32(gic, "revision", 2);
+    qdev_prop_set_uint32(gic, "num-cpu", cpus);
+    qdev_prop_set_uint32(gic, "num-irq", M7332_GIC_IRQS);
+    gic_bus = SYS_BUS_DEVICE(gic);
+    sysbus_realize_and_unref(gic_bus, &error_fatal);
+    sysbus_mmio_map(gic_bus, 0, M7332_GIC_DIST);
+    sysbus_mmio_map(gic_bus, 1, M7332_GIC_CPU);
+
+    global_timer = m7332_create_timer(TYPE_A9_GTIMER, cpus,
+                                      M7332_GLOBAL_TIMER);
+    private_timer = m7332_create_timer(TYPE_ARM_MPTIMER, cpus,
+                                       M7332_PRIVATE_TIMER);
+    for (i = 0; i < cpus; i++) {
+        DeviceState *cpu = DEVICE(qemu_get_cpu(i));
+        unsigned ppi = M7332_GIC_IRQS - GIC_INTERNAL + i * GIC_INTERNAL;
+
+        sysbus_connect_irq(gic_bus, i, qdev_get_gpio_in(cpu, ARM_CPU_IRQ));
+        sysbus_connect_irq(gic_bus, i + cpus,
+                           qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
+        sysbus_connect_irq(global_timer, i, qdev_get_gpio_in(gic, ppi + 27));
+        sysbus_connect_irq(private_timer, i, qdev_get_gpio_in(gic, ppi + 30));
+    }
+
+    /* UART0 is a 16550A with one register per eight bytes of RIU space. */
+    serial_mm_init(memory, M7332_UART0, 3, qdev_get_gpio_in(gic, 0),
+                   M7332_UART_CLOCK / 16, serial_hd(0), DEVICE_LITTLE_ENDIAN);
+
+    m7332_load_atags(machine);
+    s->boot_info.ram_size = machine->ram_size;
+    s->boot_info.loader_start = M7332_RAM_BASE;
+    s->boot_info.board_id = -1;
+    s->boot_info.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
+    s->boot_info.modify_dtb = m7332_fixup_dtb;
+    /* Vendor arch/arm/kernel/head-common.S::__vet_atags overwrites r2
+     * with 0x23000000.  The stock Image has mov r2,#0x23000000 at
+     * 0xc00081cc.  QEMU's usual placement after the initrd is ignored.
+     */
+    s->boot_info.skip_dtb_autoload = true;
+    arm_load_kernel(ARM_CPU(qemu_get_cpu(0)), machine, &s->boot_info);
+    s->boot_info.dtb_start = M7332_DTB;
+    if (arm_load_dtb(M7332_DTB, &s->boot_info,
+                     M7332_RAM_BASE + M7332_RAM_SIZE, &address_space_memory,
+                     machine, ARM_CPU(qemu_get_cpu(0))) < 0) {
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void m7332_class_init(ObjectClass *class, const void *data)
+{
+    static const char * const cpu_types[] = { ARM_CPU_TYPE_NAME("cortex-a15"), NULL };
+    MachineClass *mc = MACHINE_CLASS(class);
+
+    mc->desc = "MediaTek MT9602 / MStar M7332 (early boot)";
+    mc->init = m7332_init;
+    mc->valid_cpu_types = cpu_types;
+    mc->default_cpu_type = cpu_types[0];
+    mc->max_cpus = 4;
+    mc->default_ram_id = "m7332.dram";
+    mc->default_ram_size = M7332_RAM_SIZE;
+    mc->no_parallel = true;
+    mc->no_floppy = true;
+    mc->no_cdrom = true;
+}
+
+static const TypeInfo m7332_type = {
+    .name = TYPE_M7332_MACHINE,
+    .parent = TYPE_MACHINE,
+    .instance_size = sizeof(M7332Machine),
+    .class_init = m7332_class_init,
+    .interfaces = arm_machine_interfaces,
+};
+
+static void m7332_register_types(void)
+{
+    type_register_static(&m7332_type);
+}
+
+type_init(m7332_register_types);
