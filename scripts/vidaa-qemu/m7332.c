@@ -48,7 +48,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 #define M7332_FB_PHYS       0x38000000
 #define M7332_FB_WIDTH      1920
 #define M7332_FB_HEIGHT     1080
-#define M7332_FB_SIZE       (M7332_FB_WIDTH * M7332_FB_HEIGHT * 4)
+/* DirectFB uses a front and a back buffer; capture both so the active one
+ * can be inspected whichever way it flips. */
+#define M7332_FB_FRAMES     2
+#define M7332_FB_SIZE       (M7332_FB_WIDTH * M7332_FB_HEIGHT * 4 * M7332_FB_FRAMES)
 
 static const struct {
     uint32_t base;
@@ -170,10 +173,11 @@ static void m7332_fb_capture(void *opaque)
     if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
         memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
         if (path && *path) {
-            g_autofree uint8_t *rgb = g_malloc(M7332_FB_WIDTH * M7332_FB_HEIGHT * 3);
+            size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT * M7332_FB_FRAMES;
+            g_autofree uint8_t *rgb = g_malloc(pixels * 3);
             size_t i;
 
-            for (i = 0; i < M7332_FB_WIDTH * M7332_FB_HEIGHT; i++) {
+            for (i = 0; i < pixels; i++) {
                 const uint8_t *p = buf + i * 4;
                 rgb[i * 3 + 0] = p[2];
                 rgb[i * 3 + 1] = p[1];
@@ -182,8 +186,9 @@ static void m7332_fb_capture(void *opaque)
 
             FILE *f = fopen(path, "wb");
             if (f) {
-                fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH, M7332_FB_HEIGHT);
-                fwrite(rgb, 1, M7332_FB_WIDTH * M7332_FB_HEIGHT * 3, f);
+                fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH,
+                        M7332_FB_HEIGHT * M7332_FB_FRAMES);
+                fwrite(rgb, 1, pixels * 3, f);
                 fclose(f);
             }
         }

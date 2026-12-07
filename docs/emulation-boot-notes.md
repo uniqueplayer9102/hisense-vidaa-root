@@ -229,10 +229,25 @@ further: with `MI_HWCAPS_Init` stubbed and the real `MI_SYS_Init` running,
 fails with `DFB_UNSUPPORTED` because no MStar OSD/GOP screen can be
 registered on the emulated hardware.
 
-Rendering the native UI would require emulating the MStar GOP/MI display
-subsystem (surfaces, OSD layers, register banks), not just a framebuffer
-device. The `m7332_fb.ko` framebuffer and the host PPM capture remain useful
-for that future work and for checking what the guest draws.
+Hisense also publishes the DirectFB source (with the MStar MI graphics
+driver, the devmem/fbdev system modules and the MI headers in
+`DependencyLib/ARM/*.tar.gz`) in
+[SmartTV-SeriesVidaaU7_NT](https://github.com/opensource-hisense/SmartTV-SeriesVidaaU7_NT).
+Reading it turned the bring-up into a sequence of specific driver contracts:
+
+- `FBIOGET_DFB_RESERVED` must report non-zero, or DirectFB closes the fb.
+- `FBIOGET_MEM_INFO` must return a valid physical range, or DirectFB tries
+  to set up IOMMU/OSD memory instead.
+- The mode test uses `DLBM_BACKVIDEO`, which returns `DFB_UNSUPPORTED`
+  unless `fix.ypanstep` or `fix.ywrapstep` is non-zero, and then needs two
+  frames of framebuffer memory (`yres_virtual *= 2`).
+
+With those implemented in `m7332_fb.ko` (plus `fb_pan_display`, two frames
+reserved, and a zero-fill fallback for unknown read ioctls), DirectFB
+initializes the layer, allocates a 1920x1080 ARGB surface and uses its generic
+software rasterizer. The vendor `directfbrc` is then kept as-is (`devmem`),
+since the TV build has no fbdev system module. The host capture reads both
+frames so the front and back buffers can be inspected.
 
 ### Earlier `qemu-arm` chroot
 
