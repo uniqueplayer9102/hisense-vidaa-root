@@ -233,6 +233,28 @@ Hisense also publishes the DirectFB source (with the MStar MI graphics
 driver, the devmem/fbdev system modules and the MI headers in
 `DependencyLib/ARM/*.tar.gz`) in
 [SmartTV-SeriesVidaaU7_NT](https://github.com/opensource-hisense/SmartTV-SeriesVidaaU7_NT).
+The MI SDK headers (`mi_disp.h`, `mi_osd.h`, `mi_sys.h`, `mi_common.h`,
+...) are in `oss/part2/directfb/directfb_1.4.2/1.4.2/DependencyLib/ARM/mi.tar.gz`
+and `mi_mtk_c4tv.tar.gz`; the earlier question "where is mi_disp.h" is
+answered by those archives.
+
+The MStar fb ioctl contract (from the published `mstar_mi` driver) is:
+
+- `FBIOGET_DFB_RESERVED` non-zero, `FBIOGET_BOOTLOGO_USED`,
+  `FBIOGET_MEM_INFO` with a valid range;
+- `DLBM_BACKVIDEO` requires `ypanstep`/`ywrapstep` and two frames.
+
+After implementing these, DirectFB initializes its layer, double-buffers and
+pans on the emulated framebuffer (`pan yoffset 1080` alternates with 0). It
+still cannot paint: the software rasterizer reports
+`Genefx: Could not lock destination/source`, because every surface pool in the
+TV's devmem system is backed by MStar CMA/MI hardware (`mi_memory_backend.c`,
+`utopia_memory_backend.c`, `sti_memory_backend.c`). The TV image ships no
+plain-memory backend and no fbdev system module.
+
+Next step for actual pixels: build the open-source `systems/fbdev` module (and
+optionally a software gfxdriver) from the U7 tree for ARM and load it into the
+vendor DirectFB, so surfaces come from the framebuffer instead of MI CMA.
 Reading it turned the bring-up into a sequence of specific driver contracts:
 
 - `FBIOGET_DFB_RESERVED` must report non-zero, or DirectFB closes the fb.

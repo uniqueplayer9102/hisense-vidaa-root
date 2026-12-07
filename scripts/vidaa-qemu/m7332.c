@@ -173,9 +173,14 @@ static void m7332_fb_capture(void *opaque)
     if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
         memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
         if (path && *path) {
+            static unsigned counter;
             size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT * M7332_FB_FRAMES;
             g_autofree uint8_t *rgb = g_malloc(pixels * 3);
+            g_autofree char *name = getenv("M7332_FB_CAPTURE_ALL")
+                ? g_strdup_printf("%s-%04u.ppm", path, counter++)
+                : g_strdup(path);
             size_t i;
+            FILE *f;
 
             for (i = 0; i < pixels; i++) {
                 const uint8_t *p = buf + i * 4;
@@ -184,7 +189,7 @@ static void m7332_fb_capture(void *opaque)
                 rgb[i * 3 + 2] = p[0];
             }
 
-            FILE *f = fopen(path, "wb");
+            f = counter < 64 ? fopen(name, "wb") : NULL;
             if (f) {
                 fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH,
                         M7332_FB_HEIGHT * M7332_FB_FRAMES);
@@ -194,7 +199,8 @@ static void m7332_fb_capture(void *opaque)
         }
     }
 
-    timer_mod(&s->fb_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 500);
+    timer_mod(&s->fb_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+              (getenv("M7332_FB_CAPTURE_ALL") ? 100 : 500));
 }
 
 static void m7332_init(MachineState *machine)
@@ -230,6 +236,17 @@ static void m7332_init(MachineState *machine)
         memory_region_add_subregion(memory, m7332_dram[i].base, bank);
     }
     create_unimplemented_device("m7332.riu", M7332_RIU_BASE, M7332_RIU_SIZE);
+
+    /* Addresses outside the modelled RAM banks and the RIU must still
+     * respond: a real MStar chip decodes most of its 4 GiB space, and a
+     * guest access to an unmapped address raises an external abort that
+     * shows up as SIGBUS in userspace. Map the gaps as unimplemented
+     * devices so reads return zero and drivers fail gracefully instead. */
+    create_unimplemented_device("m7332.low", 0x00000000, M7332_RAM_BASE);
+    create_unimplemented_device("m7332.chip_top", 0x1e000000, 0x01000000);
+    create_unimplemented_device("m7332.gap1", 0x3f600000, 0x4dc00000 - 0x3f600000);
+    create_unimplemented_device("m7332.gap2", 0x56600000, 0xb2a00000 - 0x56600000);
+    create_unimplemented_device("m7332.gap3", 0xe0000000, 0x100000000ULL - 0xe0000000);
 
     s->fb_shadow = g_malloc0(M7332_FB_SIZE);
     timer_init_ms(&s->fb_timer, QEMU_CLOCK_VIRTUAL, m7332_fb_capture, s);
