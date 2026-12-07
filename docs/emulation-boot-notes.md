@@ -95,29 +95,68 @@ Cortex-A53 cores, though Linux and the VIDAA userland run in 32-bit ARM mode.
   is Linux 4.19.116 and includes additional M7332 HAL code under
   `drivers/mstar2/hal/m7332`.
 
-### Build and probe
+### Build and boot the stock userspace
 
 In WSL, extract the [QEMU 10.2.0 source release](https://download.qemu.org/qemu-10.2.0.tar.xz)
 on the Linux filesystem. The build uses a C compiler, Python, Meson, Ninja,
-pkg-config, and the GLib, Pixman and libfdt development headers.
-
-From the VIDAA repository directory in WSL:
+pkg-config, and the GLib, Pixman and libfdt development headers. From the
+repository directory:
 
 ```sh
-sh scripts/vidaa-qemu/build-m7332.sh ~/qemu-10.2.0
-~/qemu-10.2.0/build-m7332/qemu-system-arm -M m7332 \
-  -kernel /mnt/g/tvdump/extract/kernel_b.bin \
-  -dtb /mnt/g/tvdump/extract/dtb.bin \
-  -append 'console=ttyS0,115200 earlycon=uart8250,mmio32,0x1f201300,115200n8' \
-  -nographic -nic none -no-reboot
+sh scripts/vidaa-qemu/build-m7332.sh ~/qemu-10.2.0 ~/qemu-m7332-build
+sh scripts/vidaa-qemu/run-stock.sh
 ```
 
-The early-boot model uses the primary memory bank, Cortex-A15 CPU emulation,
-the GIC at `0x16001000`/`0x16002000`, and a 16550 UART with an eight-byte
-register stride at `0x1f201300`. The latter is required even before Linux
-initializes its own serial driver: the stock decompressor polls the UART line
-status register at `0x1f201328`. The probe boots the dumped uImage without
-attaching the TV's flash. Full VIDAA boot on this board requires more devices.
+`run-stock.sh` unpacks `rootfs_b.bin`, adds a tiny `/init` that mounts
+`/proc`, `/sys` and `/dev/shm`, packs the result as a gzip `newc` initramfs
+(`make-initrd.py`, no host `cpio` needed), and boots the stock kernel with it.
+All paths can be overridden with `DUMP`, `WORK`, `QEMU`, `MEMORY` and `JOBS`.
+
+The board model uses the primary memory bank at `0x20200000`, four Cortex-A15
+CPUs, the GIC at `0x16001000`/`0x16002000`, and a 16550 UART with an eight-byte
+register stride at `0x1f201300`. The latter is needed before Linux's own serial
+driver: the stock decompressor polls the UART line status register at
+`0x1f201328`.
+
+Two vendor quirks matter:
+
+- `CONFIG_MP_PLATFORM_ARM_64bit_BOOTARGS_NODTB=y` makes the kernel ignore the
+  DTB's `linux,initrd-start/end` and read `initrd=` from the ATAG command line.
+  `m7332.c` appends that value after `arm_load_kernel()` has placed the image.
+- `CONFIG_HAVE_ARM_ARCH_TIMER` is unset; the local timer is driven over CP15
+  with PPI 30, wired to `CNTP` rather than an `arm_mptimer` device.
+
+These initcalls require real MStar hardware and are blacklisted so userspace
+can start:
+
+```
+mstar_mci_init,ehci_hcd_init,msb250x_udc_init,mzc_driver_init,mstar_emac_drv_init_module
+```
+
+`mstar_emac_drv_init_module` is essential: its probe hits an explicit
+`BUG()` at `drivers/mstar2/drv/emac/mdrv_emac_v3.c:4147` when the DMA pool is
+zero-sized (`alloRAM_VA_BASE = 0x0`, `alloRAM_SIZE = 0x0`). Without the
+blacklist the BUG kills PID 1 and the kernel panics. Networking is disabled in
+the guest anyway (`-nic none`).
+
+Observed with the dumped rootfs:
+
+```
+Trying to unpack rootfs image as initramfs...
+Run /init as init process
+VIDAA_STOCK_ROOTFS_INIT
+INIT: added agetty on ttyS0 with id S0
+/etc/init.d/rcS.utopia.linux
+CC_THIRD_PARTY_APP_AS_NON_ROOT to exec [MountService]
+[DowngradeNFX]Timer count down[20]
+```
+
+So the stock kernel reaches VIDAA SysV init, `rcS`, `rcS.utopia.linux` and the
+vendor services. Many hardware-dependent steps still fail (missing eMMC
+partitions, no framebuffer, `devpts` is not compiled into this kernel,
+`kdrv_xc.ko` cannot load), so the native UI does not render. Earlier, a small
+BusyBox initramfs was used to prove the kernel could reach userspace with
+`VIDAA_STOCK_INIT_OK`.
 
 ### Earlier `qemu-arm` chroot
 

@@ -17,7 +17,6 @@
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
 #include "hw/timer/a9gtimer.h"
-#include "hw/timer/arm_mptimer.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/device_tree.h"
@@ -36,7 +35,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 #define M7332_GIC_CPU       0x16002000
 #define M7332_GIC_IRQS      384
 #define M7332_GLOBAL_TIMER  0x16000200
-#define M7332_PRIVATE_TIMER 0x16000600
+#define M7332_TIMER_CLOCK   12000000
+#define M7332_LOCAL_TIMER_IRQ 30
 #define M7332_RIU_BASE      0x1f000000
 #define M7332_RIU_SIZE      (16 * MiB)
 #define M7332_UART0         0x1f201300
@@ -57,14 +57,19 @@ struct M7332Machine {
     MemoryRegion extra_ram[ARRAY_SIZE(m7332_dram) - 1];
 };
 
-static void m7332_load_atags(const MachineState *machine)
+static void m7332_load_atags(const struct arm_boot_info *info)
 {
-    const char *options = machine->kernel_cmdline;
+    const char *options = info->kernel_cmdline;
+    /* This kernel ignores the DT's initrd properties and reads initrd= instead. */
+    g_autofree char *initrd = info->initrd_size
+        ? g_strdup_printf(" initrd=0x%" HWADDR_PRIx ",%" HWADDR_PRIu,
+                          info->initrd_start, info->initrd_size)
+        : g_strdup("");
     g_autofree char *cmdline = g_strdup_printf(
-        "LX_MEM=0x%x LX_MEM2=0x%x,0x%x LX_MEM3=0x%x,0x%x %s",
+        "LX_MEM=0x%x LX_MEM2=0x%x,0x%x LX_MEM3=0x%x,0x%x%s %s",
         m7332_dram[0].size, m7332_dram[1].base, m7332_dram[1].size,
-        m7332_dram[2].base, m7332_dram[2].size,
-        options && *options ? options : "console=ttyS0,115200 earlycon");
+        m7332_dram[2].base, m7332_dram[2].size, initrd,
+        options && *options ? options : "console=ttyS0,115200");
     uint32_t tags[5 + 4 * ARRAY_SIZE(m7332_dram) + 2 +
                   M7332_CMDLINE_SIZE / 4 + 2] = {
         cpu_to_le32(5), cpu_to_le32(0x54410001), /* ATAG_CORE */
@@ -111,7 +116,7 @@ static void m7332_fixup_dtb(const struct arm_boot_info *info, void *fdt)
                                     2, (uint64_t)m7332_dram[i].size);
     }
 
-    /* Advertise the RIU stride so Linux's DT earlycon matches the UART. */
+    /* Describe the RIU UART's spacing and access width. */
     qemu_fdt_setprop(fdt, "/uart0", "compatible", uart_compatible,
                      sizeof(uart_compatible));
     qemu_fdt_setprop_sized_cells(fdt, "/uart0", "reg",
@@ -148,7 +153,7 @@ static void m7332_init(MachineState *machine)
     MemoryRegion *memory = get_system_memory();
     unsigned cpus = machine->smp.cpus;
     DeviceState *gic;
-    SysBusDevice *gic_bus, *global_timer, *private_timer;
+    SysBusDevice *gic_bus, *global_timer;
     unsigned i;
 
     if (!machine->kernel_filename || !machine->dtb) {
@@ -181,6 +186,7 @@ static void m7332_init(MachineState *machine)
 
         object_property_set_bool(cpu, "has_el2", false, &error_fatal);
         object_property_set_int(cpu, "mp-affinity", i, &error_fatal);
+        object_property_set_int(cpu, "cntfrq", M7332_TIMER_CLOCK, &error_fatal);
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
         object_unref(cpu);
     }
@@ -196,8 +202,6 @@ static void m7332_init(MachineState *machine)
 
     global_timer = m7332_create_timer(TYPE_A9_GTIMER, cpus,
                                       M7332_GLOBAL_TIMER);
-    private_timer = m7332_create_timer(TYPE_ARM_MPTIMER, cpus,
-                                       M7332_PRIVATE_TIMER);
     for (i = 0; i < cpus; i++) {
         DeviceState *cpu = DEVICE(qemu_get_cpu(i));
         unsigned ppi = M7332_GIC_IRQS - GIC_INTERNAL + i * GIC_INTERNAL;
@@ -206,14 +210,15 @@ static void m7332_init(MachineState *machine)
         sysbus_connect_irq(gic_bus, i + cpus,
                            qdev_get_gpio_in(cpu, ARM_CPU_FIQ));
         sysbus_connect_irq(global_timer, i, qdev_get_gpio_in(gic, ppi + 27));
-        sysbus_connect_irq(private_timer, i, qdev_get_gpio_in(gic, ppi + 30));
+        /* MStar's smp_twd driver programs CNTP over CP15 and uses PPI 30. */
+        qdev_connect_gpio_out(cpu, GTIMER_PHYS,
+                              qdev_get_gpio_in(gic, ppi + M7332_LOCAL_TIMER_IRQ));
     }
 
     /* UART0 is a 16550A with one register per eight bytes of RIU space. */
     serial_mm_init(memory, M7332_UART0, 3, qdev_get_gpio_in(gic, 0),
                    M7332_UART_CLOCK / 16, serial_hd(0), DEVICE_LITTLE_ENDIAN);
 
-    m7332_load_atags(machine);
     s->boot_info.ram_size = machine->ram_size;
     s->boot_info.loader_start = M7332_RAM_BASE;
     s->boot_info.board_id = -1;
@@ -225,6 +230,7 @@ static void m7332_init(MachineState *machine)
      */
     s->boot_info.skip_dtb_autoload = true;
     arm_load_kernel(ARM_CPU(qemu_get_cpu(0)), machine, &s->boot_info);
+    m7332_load_atags(&s->boot_info);
     s->boot_info.dtb_start = M7332_DTB;
     if (arm_load_dtb(M7332_DTB, &s->boot_info,
                      M7332_RAM_BASE + M7332_RAM_SIZE, &address_space_memory,
@@ -242,6 +248,7 @@ static void m7332_class_init(ObjectClass *class, const void *data)
     mc->init = m7332_init;
     mc->valid_cpu_types = cpu_types;
     mc->default_cpu_type = cpu_types[0];
+    mc->default_cpus = 4;
     mc->max_cpus = 4;
     mc->default_ram_id = "m7332.dram";
     mc->default_ram_size = M7332_RAM_SIZE;

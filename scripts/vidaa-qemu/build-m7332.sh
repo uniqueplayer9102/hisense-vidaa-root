@@ -25,7 +25,6 @@ config M7332
     depends on ARM && TCG
     select ARM_GIC
     select A9_GTIMER
-    select ARM_MPTIMER
     select SERIAL_MM
     select UNIMP
 EOF

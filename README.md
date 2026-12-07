@@ -62,15 +62,28 @@ An alternative documented path on this SoC family is the opkg IPK install
 
 ## Emulation
 
-### Full-system kernel (not possible from the dump alone)
+### Full-system stock kernel (works, with a custom board model)
 
-The stock kernel is 32-bit ARM, built only for the MStar platform
-(`CONFIG_ARCH_MSTAR=y`, `CONFIG_MSTAR_M7332=y`, no `ARCH_VIRT`/`MULTI_V7`), and
-there is no QEMU machine model for M7332. Boot attempts on `virt`, `vexpress`,
-`realview` (32-bit) and `virt` aarch64 all produced no kernel output. Booting
-the stock kernel would need its source (Hisense has not provided it) rebuilt
-for a QEMU-supported machine, or a custom M7332 QEMU model. Scripts:
-`scripts/kernel-boot-attempt.sh`, `scripts/kernel-a64-attempt.sh`.
+The stock kernel is 32-bit ARM and built only for the MStar platform
+(`CONFIG_ARCH_MSTAR=y`, `CONFIG_MSTAR_M7332=y`, no `ARCH_VIRT`/`MULTI_V7`), so
+it will not boot on QEMU's `virt`, `vexpress` or `realview` boards. We added an
+experimental `-M m7332` machine to QEMU 10.2.0 instead. It boots the dumped
+`kernel_b.bin` and `dtb.bin` and reaches VIDAA's own SysV init and startup
+scripts when the dumped rootfs is supplied as an initramfs:
+
+```sh
+sh scripts/vidaa-qemu/build-m7332.sh ~/qemu-10.2.0 ~/qemu-m7332-build
+sh scripts/vidaa-qemu/run-stock.sh
+```
+
+`run-stock.sh` repacks `rootfs_b.bin` with `make-initrd.py` and blacklists five
+initcalls that need real MStar hardware. In particular, the EMAC probe hits an
+explicit `BUG()` at `drivers/mstar2/drv/emac/mdrv_emac_v3.c:4147` because its
+DMA pool is zero-sized, which kills PID 1. See `docs/emulation-boot-notes.md`
+for the observed boot log, the memory map and the remaining gaps (no
+framebuffer, missing partitions, no `devpts` in this kernel build). Earlier
+attempts on generic boards are kept in `scripts/kernel-boot-attempt.sh` and
+`scripts/kernel-a64-attempt.sh`.
 
 ### Userland emulator (works)
 
