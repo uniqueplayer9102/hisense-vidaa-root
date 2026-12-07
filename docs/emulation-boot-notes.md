@@ -218,10 +218,21 @@ one crash and exposes the next hardware dependency:
    `application/MMAP_MI.h` are not backed by emulated hardware.
 
 Forcing `system=fbdev` in the four `directfbrc` files does not bypass this:
-VIDAA's DirectFB still calls `MI_SYS_Init()` before drawing, so the
-framebuffer capture only shows the test pattern written by `m7332_fb.ko`.
-Rendering the native UI therefore needs MI memory-pool and GOP support, not
-just a fbdev device.
+the vendor DirectFB ships only `systems/libdirectfb_devmem.so`, so `fbdev`
+is reported as unsupported. VIDAA's DirectFB always goes through the MStar
+`devmem` system plus the `mstar_mi` graphics driver, which talks to GOP
+registers and the MI OSD/display APIs.
+
+Stubbing the MI layer in userspace (`fakemi/`, `fake_mik.ko`) gets the stack
+further: with `MI_HWCAPS_Init` stubbed and the real `MI_SYS_Init` running,
+`MI_DISP_Init` succeeds and DirectFB opens `/dev/fb0`. `DirectFBCreate` then
+fails with `DFB_UNSUPPORTED` because no MStar OSD/GOP screen can be
+registered on the emulated hardware.
+
+Rendering the native UI would require emulating the MStar GOP/MI display
+subsystem (surfaces, OSD layers, register banks), not just a framebuffer
+device. The `m7332_fb.ko` framebuffer and the host PPM capture remain useful
+for that future work and for checking what the guest draws.
 
 ### Earlier `qemu-arm` chroot
 

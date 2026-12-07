@@ -1,7 +1,8 @@
 #!/bin/sh
-# Experimental: boot the stock kernel with a guest /dev/fb0 and capture the
-# framebuffer to a PPM image. Requires the prepared 4.19 MStar kernel tree
-# used by fbmodule/Makefile and the dumped eMMC image for the extra partitions.
+# Experimental: boot the stock kernel with a guest /dev/fb0, stub the MStar MI
+# interfaces VIDAA's DirectFB expects, and capture the framebuffer to a PPM.
+# Requires the prepared 4.19 MStar kernel tree used by the fbmodule/fakemik
+# Makefiles and the dumped eMMC image for the extra partitions.
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -14,17 +15,22 @@ capture=${CAPTURE:-$work/frame.ppm}
 
 tree=$work/rootfs-ui
 initrd=$work/vidaa-ui-initrd.gz
-fbdir=$work/fbmodule
 
 [ -f "$qemu" ] || { echo "missing QEMU: $qemu" >&2; exit 1; }
 [ -f "$image" ] || { echo "missing eMMC dump: $image" >&2; exit 1; }
 [ -f "$kdir/Makefile" ] || { echo "missing prepared kernel: $kdir" >&2; exit 1; }
 
-# kbuild cannot handle spaces in M=; build from a path without spaces.
-rm -rf "$fbdir"; mkdir -p "$fbdir"
-cp "$here/fbmodule/m7332_fb.c" "$fbdir/"
-sed "s|^KDIR ?=.*|KDIR ?= $kdir|" "$here/fbmodule/Makefile" > "$fbdir/Makefile"
-make -C "$fbdir" >/dev/null
+# kbuild cannot handle spaces in M=; build modules from paths without spaces.
+for module in fbmodule fakemik; do
+    rm -rf "$work/$module"
+    mkdir -p "$work/$module"
+    cp "$here/$module/"* "$work/$module/"
+    sed "s|^KDIR ?=.*|KDIR ?= $kdir|" "$here/$module/Makefile" > "$work/$module/Makefile"
+    make -C "$work/$module" >/dev/null
+done
+
+# LD_PRELOAD stub for MI_SYS_Init / MI_DISP_* (userspace side).
+make -C "$here/fakemi" >/dev/null
 
 rm -rf "$tree"
 unsquashfs -f -d "$tree" "$dump/rootfs_b.bin" >/dev/null
@@ -37,14 +43,24 @@ mount -t sysfs none /sys
 mkdir -p /dev/shm /dev/pts /var/run
 mount -t tmpfs none /dev/shm
 mount -t tmpfs none /dev/pts
+
 insmod /basic/modules/m7332_fb.ko
-echo "insmod_fb_rc=$?"
+insmod /basic/modules/fake_mik.ko
+mkdir -p /dev/mik
+maj=$(awk '$2=="mik" {print $1}' /proc/devices)
+[ -n "$maj" ] && mknod /dev/mik/sys c "$maj" 0
+chmod 666 /dev/mik/sys 2>/dev/null
+echo "fake_mik_major=$maj"
+
 cat /proc/fb
+export LD_PRELOAD=/basic/lib/libfakemi.so
 exec /sbin/init
 EOF
 chmod +x "$tree/init"
 
-cp "$fbdir/m7332_fb.ko" "$tree/basic/modules/"
+cp "$work/fbmodule/m7332_fb.ko" "$tree/basic/modules/"
+cp "$work/fakemik/fake_mik.ko" "$tree/basic/modules/"
+cp "$here/fakemi/libfakemi.so" "$tree/basic/lib/"
 
 # The TV copies mslib into /basic/lib at boot and creates SONAME links.
 cp -a "$tree/mslib/." "$tree/basic/lib/"
@@ -66,6 +82,18 @@ for spec in '435457 245760 /vendor/lib' '681217 194560 /application' '1144065 40
     losetup -d "$lo"
     rmdir "$m"
 done
+
+# Avoid two crashes in hardware-only paths that are unrelated to DirectFB:
+#   - mik.ko registers a char device then fails, leaving a stale cdev owner
+#   - zram uses the MZC/lens hardware compressor and NULL-derefs
+sed -i 's|^insmod /lib/modules/mik.ko|#insmod /lib/modules/mik.ko|' \
+    "$tree/etc/init.d/rcS.utopia.linux"
+sed -i 's|^if \[ ! -f /tmp/zram_enable \]; then|if false; then|' \
+    "$tree/etc/rc.d/rc.local"
+
+# The vendor DirectFB ships only a devmem system module (no fbdev), so keep
+# the TV's own directfbrc. `patch-dfb.py` is available for experiments that
+# bypass the MI display checks, but is not applied by default.
 
 python3 "$here/make-initrd.py" "$tree" "$initrd"
 
