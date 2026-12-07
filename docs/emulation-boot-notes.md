@@ -195,6 +195,34 @@ GPU ID 0` because the GPU registers are not modelled. Fixing either would
 need considerably more vendor-device emulation; the framebuffer/capture
 infrastructure is in place for that work.
 
+### UI bring-up findings
+
+Debugging the last mile produced a consistent crash chain. Each step removes
+one crash and exposes the next hardware dependency:
+
+1. `kdrv_xc.ko` fails at `KDrv_XC_CreateSysFS` with
+   `sysfs: cannot create duplicate filename /devices/virtual/scaler/...`.
+2. `mik.ko` registers a char device (`__register_chrdev`) and then fails with
+   `-EIO`, leaving a stale cdev. When `app_man` opens it, `chrdev_open` ->
+   `cdev_get` -> `try_module_get` faults on the freed module owner pointer.
+   Skipping `insmod mik.ko` in `rcS.utopia.linux` removes this crash.
+3. zram's hardware compression path then faults independently:
+   `crypto_compress` -> `MZC_hybrid_compress` -> `mhal_lenc_cmdq_set` NULL
+   dereference. Wrapping the `rc.local` zram block in `if false; then`
+   removes it.
+4. With both skipped, `app_man` survives and DirectFB initializes, but
+   `MI_SYS_Init()` fails with `0x9` because `/dev/mik/sys` is absent.
+5. Restoring `mik.ko` with `MI_FLASH_INIT=0` and `MI_TUNER_INIT=0` in
+   `mik_init.ini` gets past the eMMC-by-name lookup, but then fails at
+   `_MI_SYS_InitMemPool` (`Error 0x3`) because the fixed MIU/CMA carveouts in
+   `application/MMAP_MI.h` are not backed by emulated hardware.
+
+Forcing `system=fbdev` in the four `directfbrc` files does not bypass this:
+VIDAA's DirectFB still calls `MI_SYS_Init()` before drawing, so the
+framebuffer capture only shows the test pattern written by `m7332_fb.ko`.
+Rendering the native UI therefore needs MI memory-pool and GOP support, not
+just a fbdev device.
+
 ### Earlier `qemu-arm` chroot
 
 Extract the active rootfs (Squashfs, lzo, `mmcblk0p20`) and copy it to a Linux
