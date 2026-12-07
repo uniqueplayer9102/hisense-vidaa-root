@@ -65,7 +65,7 @@ static int m7332_fb_zero_read(unsigned int cmd, unsigned long arg)
 #define FB_BPP 32
 #define FB_STRIDE (FB_XRES * (FB_BPP / 8))
 /* Two frames: DirectFB's DLBM_BACKVIDEO mode needs a front and back buffer. */
-#define FB_FRAMES 2
+#define FB_FRAMES 4
 #define FB_SIZE (FB_STRIDE * FB_YRES * FB_FRAMES)
 
 static struct fb_info *m7332_fb_info;
