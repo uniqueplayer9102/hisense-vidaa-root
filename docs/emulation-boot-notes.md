@@ -255,6 +255,23 @@ plain-memory backend and no fbdev system module.
 Next step for actual pixels: build the open-source `systems/fbdev` module (and
 optionally a software gfxdriver) from the U7 tree for ARM and load it into the
 vendor DirectFB, so surfaces come from the framebuffer instead of MI CMA.
+
+That module was then built with `scripts/vidaa-qemu/build-fbdev-system.sh`
+(exporting `directfb_fbdev`, the name DirectFB looks up for `system=fbdev`).
+With it loaded, the fb pool locks succeed and the physical addresses match
+the framebuffer. Two more issues were fixed:
+
+- The MIU CPU offset in `directfbrc` must be identity (`mst_miu0_cpu_offset=0`),
+  otherwise DirectFB adds `0x20000000` and writes to the wrong memory.
+- A windowed primary surface still went through an MMA/IOMMU allocation that
+  fails (`/dev/mma` returns `ENOTTY`). Calling
+  `SetCooperativeLevel(DFSCL_EXCLUSIVE)` before `CreateSurface()` avoids it.
+
+After those, a small DirectFB test app reports `OK` for every `SetColor`,
+`FillRectangle` and `Flip`, and DirectFB pans between its two buffers. The
+captured framebuffer still stays black: the vendor layer flip is handed to the
+MStar display hardware, so drawn pixels never reach the framebuffer memory that
+QEMU can observe. Emulating the GOP flip/OSD path is the remaining step.
 Reading it turned the bring-up into a sequence of specific driver contracts:
 
 - `FBIOGET_DFB_RESERVED` must report non-zero, or DirectFB closes the fb.

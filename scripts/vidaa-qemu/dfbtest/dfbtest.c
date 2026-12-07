@@ -30,6 +30,13 @@ int main(void)
         EXIT(2);
     }
 
+    /* Exclusive/fullscreen mode makes the primary surface the real layer
+     * framebuffer instead of a window that needs an MMA/IOMMU allocation. */
+    ret = dfb->SetCooperativeLevel(dfb, DFSCL_EXCLUSIVE);
+    if (ret) {
+        EXIT(4);
+    }
+
     desc.flags = DSDESC_CAPS;
     desc.caps = DSCAPS_PRIMARY;
     ret = dfb->CreateSurface(dfb, &desc, &screen);
@@ -38,10 +45,13 @@ int main(void)
     }
 
     for (i = 0; i < 8; i++) {
-        screen->SetColor(screen, i & 1 ? 0xff : 0,
-                         i & 2 ? 0xff : 0, i & 4 ? 0xff : 0, 0xff);
-        screen->FillRectangle(screen, i * 240, 0, 240, 1080);
-        screen->Flip(screen, NULL, DSFLIP_WAITFORSYNC);
+        ret = screen->SetColor(screen, i & 1 ? 0xff : 0,
+                              i & 2 ? 0xff : 0, i & 4 ? 0xff : 0, 0xff);
+        fprintf(stderr, "dfbtest: SetColor(%d) = %s\n", i, DirectResultString(ret));
+        ret = screen->FillRectangle(screen, i * 240, 0, 240, 1080);
+        fprintf(stderr, "dfbtest: FillRectangle(%d) = %s\n", i, DirectResultString(ret));
+        ret = screen->Flip(screen, NULL, DSFLIP_WAITFORSYNC);
+        fprintf(stderr, "dfbtest: Flip(%d) = %s\n", i, DirectResultString(ret));
     }
 
     sleep(3);
