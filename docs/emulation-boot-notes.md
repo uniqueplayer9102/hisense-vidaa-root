@@ -158,6 +158,43 @@ partitions, no framebuffer, `devpts` is not compiled into this kernel,
 BusyBox initramfs was used to prove the kernel could reach userspace with
 `VIDAA_STOCK_INIT_OK`.
 
+### Experimental framebuffer and GPU
+
+The stock kernel has `CONFIG_FB=y` but no concrete framebuffer or simplefb
+driver, and `CONFIG_FB_SIMPLE`/`CONFIG_FB_ARMCLCD` are disabled. The vendor
+userspace ships `mstar_fbdev_mi.ko`, but it depends on `mik.ko`, which in turn
+needs `*_IMPL_*` symbols from `kdrv_xc.ko`. On QEMU that module fails at
+`sysfs: cannot create duplicate filename` in `KDrv_XC_CreateSysFS`, so the
+chain never reaches `/dev/fb0`.
+
+`run-ui.sh` takes a different route: `fbmodule/m7332_fb.c` is a small loadable
+module built against the prepared MStar 4.19 tree (`CONFIG_MODVERSIONS` is
+off, so the stock vermagic is enough). It registers a 1920x1080x32 `/dev/fb0`
+backed by RAM at `0x38000000`, and the QEMU machine periodically snapshots
+that window to a PPM when any pixel changes. Set `CAPTURE` to choose the path.
+
+```
+sh scripts/vidaa-qemu/run-ui.sh
+python3 scripts/vidaa-qemu/ppm-to-png.py /root/m7332-stock-analysis/frame.ppm frame.png
+```
+
+The script also folds `mslib` into `/basic/lib` (with SONAME links) and copies
+the `vendor/lib`, `application` and `config` partitions into the initramfs.
+With those present the boot reaches `start boot_animation`, `app_man` and
+DirectFB fusion initialization:
+
+```
+[WARN] Detect 'app_man' MAP_FIXED mmap to the range reserved for DFB ...
+commandline read: app_man
+```
+
+At that point `app_man` crashes in `try_module_get` via `chrdev_open` on an
+invalid cdev owner pointer, and nothing has been drawn to the framebuffer
+yet. The Mali module loads but its probe fails with `HW product - Unknown
+GPU ID 0` because the GPU registers are not modelled. Fixing either would
+need considerably more vendor-device emulation; the framebuffer/capture
+infrastructure is in place for that work.
+
 ### Earlier `qemu-arm` chroot
 
 Extract the active rootfs (Squashfs, lzo, `mmcblk0p20`) and copy it to a Linux

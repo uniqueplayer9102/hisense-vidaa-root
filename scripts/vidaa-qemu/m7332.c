@@ -8,6 +8,7 @@
 #include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
+#include "qemu/timer.h"
 #include "qemu/units.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/machines-qom.h"
@@ -42,6 +43,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 #define M7332_UART0         0x1f201300
 #define M7332_UART_CLOCK    123000000
 
+/* RAM window used by the optional guest fbdev module. The host snapshots it
+ * to a PPM file so the VIDAA UI can be inspected without a display backend. */
+#define M7332_FB_PHYS       0x38000000
+#define M7332_FB_WIDTH      1920
+#define M7332_FB_HEIGHT     1080
+#define M7332_FB_SIZE       (M7332_FB_WIDTH * M7332_FB_HEIGHT * 4)
+
 static const struct {
     uint32_t base;
     uint32_t size;
@@ -55,6 +63,8 @@ struct M7332Machine {
     MachineState parent_obj;
     struct arm_boot_info boot_info;
     MemoryRegion extra_ram[ARRAY_SIZE(m7332_dram) - 1];
+    QEMUTimer fb_timer;
+    uint8_t *fb_shadow;
 };
 
 static void m7332_load_atags(const struct arm_boot_info *info)
@@ -147,6 +157,41 @@ static SysBusDevice *m7332_create_timer(const char *type, unsigned cpus,
     return bus;
 }
 
+/* Periodically compare the guest's framebuffer against a shadow copy and
+ * write a PPM whenever it changes. Set M7332_FB_CAPTURE in the host
+ * environment to enable it; without that variable the timer is a no-op. */
+static void m7332_fb_capture(void *opaque)
+{
+    M7332Machine *s = M7332_MACHINE(opaque);
+    const char *path = getenv("M7332_FB_CAPTURE");
+    g_autofree uint8_t *buf = g_malloc(M7332_FB_SIZE);
+
+    cpu_physical_memory_read(M7332_FB_PHYS, buf, M7332_FB_SIZE);
+    if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
+        memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
+        if (path && *path) {
+            g_autofree uint8_t *rgb = g_malloc(M7332_FB_WIDTH * M7332_FB_HEIGHT * 3);
+            size_t i;
+
+            for (i = 0; i < M7332_FB_WIDTH * M7332_FB_HEIGHT; i++) {
+                const uint8_t *p = buf + i * 4;
+                rgb[i * 3 + 0] = p[2];
+                rgb[i * 3 + 1] = p[1];
+                rgb[i * 3 + 2] = p[0];
+            }
+
+            FILE *f = fopen(path, "wb");
+            if (f) {
+                fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH, M7332_FB_HEIGHT);
+                fwrite(rgb, 1, M7332_FB_WIDTH * M7332_FB_HEIGHT * 3, f);
+                fclose(f);
+            }
+        }
+    }
+
+    timer_mod(&s->fb_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 500);
+}
+
 static void m7332_init(MachineState *machine)
 {
     M7332Machine *s = M7332_MACHINE(machine);
@@ -180,6 +225,10 @@ static void m7332_init(MachineState *machine)
         memory_region_add_subregion(memory, m7332_dram[i].base, bank);
     }
     create_unimplemented_device("m7332.riu", M7332_RIU_BASE, M7332_RIU_SIZE);
+
+    s->fb_shadow = g_malloc0(M7332_FB_SIZE);
+    timer_init_ms(&s->fb_timer, QEMU_CLOCK_VIRTUAL, m7332_fb_capture, s);
+    timer_mod(&s->fb_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 
     for (i = 0; i < cpus; i++) {
         Object *cpu = object_new(machine->cpu_type);
