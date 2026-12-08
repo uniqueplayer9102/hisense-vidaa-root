@@ -97,9 +97,10 @@ sed -i 's|^if \[ ! -f /tmp/zram_enable \]; then|if false; then|' \
 
 python3 "$here/make-initrd.py" "$tree" "$initrd"
 
-# The framebuffer lives at 0x38000000; limit the kernel's RAM so it stays free.
+# The board is a 3 GiB M7332; the framebuffer RAM sits at 0xf0000000,
+# outside the kernel's memory bank (see M7332_FB_PHYS in m7332.c).
 exec env M7332_FB_CAPTURE="$capture" "$qemu" \
-    -M m7332 -m 500M -smp 4 \
+    -M m7332 -m 3072M -smp 4 \
     -kernel "$dump/kernel_b.bin" -dtb "$dump/dtb.bin" -initrd "$initrd" \
-    -append 'console=ttyS0,115200 loglevel=7 mem=380M initcall_blacklist=mstar_mci_init,ehci_hcd_init,msb250x_udc_init,mzc_driver_init,mstar_emac_drv_init_module' \
+    -append 'console=ttyS0,115200 loglevel=7 initcall_blacklist=mstar_mci_init,ehci_hcd_init,msb250x_udc_init,mzc_driver_init,mstar_emac_drv_init_module' \
     -nic none -display none -serial stdio -monitor none -no-reboot

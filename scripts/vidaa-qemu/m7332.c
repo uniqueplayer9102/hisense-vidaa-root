@@ -45,13 +45,32 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 
 /* RAM window used by the optional guest fbdev module. The host snapshots it
  * to a PPM file so the VIDAA UI can be inspected without a display backend. */
-#define M7332_FB_PHYS       0x38000000
+/* Kept outside the kernel's RAM bank on purpose: the MStar /dev/malloc
+ * driver only inserts PTEs for pages that are NOT valid Linux memory
+ * (mpool_io_remap_range), so a framebuffer inside RAM faults with SIGBUS.
+ * Must match FB_PHYS in scripts/vidaa-qemu/fbmodule/m7332_fb.c (separate
+ * compilation units, so the compiler cannot check this). */
+#define M7332_FB_PHYS       0xf0000000
+#define M7332_FB_RAM_SIZE   (64 * MiB)
 #define M7332_FB_WIDTH      1920
 #define M7332_FB_HEIGHT     1080
 /* DirectFB uses a front and a back buffer; capture both so the active one
  * can be inspected whichever way it flips. */
-#define M7332_FB_FRAMES     2
+#define M7332_FB_FRAMES     4
 #define M7332_FB_SIZE       (M7332_FB_WIDTH * M7332_FB_HEIGHT * 4 * M7332_FB_FRAMES)
+
+/* The MStar GOP window registers live in the RIU at word index 0x20200
+ * (mhal_graphic_reg.h: GOP_REG_DIRECT_BASE) plus 0x200000 for the RIU mapping.
+ * Only this 64 KiB slice is modelled; the rest of the RIU stays unimplemented. */
+#define M7332_GOP_RIU_BASE  (M7332_RIU_BASE + 0x240000)
+#define M7332_GOP_RIU_SIZE  0x10000
+#define M7332_GOP_BANK_STRIDE 0x600   /* GOP_2G/1G/... bank offsets, in bytes */
+#define M7332_GOP_WIN_STRIDE  0x80
+#define M7332_GOP_WIN0_CTRL   0x600
+#define M7332_GOP_WIN0_ADDR   0x604
+#define M7332_GOP_WIN0_PITCH  0x624
+#define M7332_GOP_BANKS       5
+#define M7332_GOP_WINS        2
 
 /* One large bank: the stock kernel can address it and the initrd (which can
  * hold the whole TV rootfs) has to fit inside the primary bank. */
@@ -66,8 +85,15 @@ struct M7332Machine {
     MachineState parent_obj;
     struct arm_boot_info boot_info;
     MemoryRegion extra_ram[ARRAY_SIZE(m7332_dram) - 1];
+    MemoryRegion fb_ram;
     QEMUTimer fb_timer;
     uint8_t *fb_shadow;
+    /* Minimal MStar GOP window model, indexed [bank][window]. */
+    MemoryRegion gop_riu;
+    uint8_t gop_regs[M7332_GOP_RIU_SIZE];
+    uint32_t gop_addr[M7332_GOP_BANKS][M7332_GOP_WINS];
+    uint16_t gop_pitch[M7332_GOP_BANKS][M7332_GOP_WINS];
+    bool gop_enable[M7332_GOP_BANKS][M7332_GOP_WINS];
 };
 
 static void m7332_load_atags(const struct arm_boot_info *info)
@@ -166,6 +192,105 @@ static SysBusDevice *m7332_create_timer(const char *type, unsigned cpus,
     return bus;
 }
 
+/* Track the GOP window registers the display driver programs.  The register
+ * file is byte-addressed (the RIU is accessed as 16-bit words, but Linux and
+ * DirectFB issue both 16- and 32-bit accesses), so keep raw bytes and decode
+ * the fields of interest after every write. */
+static void m7332_gop_update(M7332Machine *s, unsigned bank, unsigned win)
+{
+    unsigned base = M7332_GOP_WIN0_CTRL +
+                    bank * M7332_GOP_BANK_STRIDE + win * M7332_GOP_WIN_STRIDE;
+    uint32_t addr = ldl_le_p(&s->gop_regs[base -
+                         M7332_GOP_WIN0_CTRL + M7332_GOP_WIN0_ADDR]);
+    uint16_t pitch = lduw_le_p(&s->gop_regs[base -
+                          M7332_GOP_WIN0_CTRL + M7332_GOP_WIN0_PITCH]);
+    bool enable = lduw_le_p(&s->gop_regs[base]) & 1;
+
+    if (addr == s->gop_addr[bank][win] && pitch == s->gop_pitch[bank][win] &&
+        enable == s->gop_enable[bank][win]) {
+        return;
+    }
+    s->gop_addr[bank][win] = addr;
+    s->gop_pitch[bank][win] = pitch;
+    s->gop_enable[bank][win] = enable;
+    if (addr || enable) {
+        fprintf(stderr, "M7332 GOP bank%u win%u addr=0x%08" PRIx32
+                " pitch=%" PRIu16 " enable=%u\n",
+                bank, win, addr, pitch, enable);
+    }
+}
+
+static uint64_t m7332_gop_riu_read(void *opaque, hwaddr addr, unsigned size)
+{
+    M7332Machine *s = M7332_MACHINE(opaque);
+
+    if (addr + size > sizeof(s->gop_regs)) {
+        return 0;
+    }
+    switch (size) {
+    case 1:
+        return s->gop_regs[addr];
+    case 2:
+        return lduw_le_p(&s->gop_regs[addr]);
+    case 4:
+        return ldl_le_p(&s->gop_regs[addr]);
+    default:
+        return 0;
+    }
+}
+
+static void m7332_gop_riu_write(void *opaque, hwaddr addr, uint64_t value,
+                                unsigned size)
+{
+    M7332Machine *s = M7332_MACHINE(opaque);
+    unsigned bank, win;
+
+    if (addr + size > sizeof(s->gop_regs)) {
+        return;
+    }
+    switch (size) {
+    case 1:
+        s->gop_regs[addr] = value;
+        break;
+    case 2:
+        stw_le_p(&s->gop_regs[addr], value);
+        break;
+    case 4:
+        stl_le_p(&s->gop_regs[addr], value);
+        break;
+    default:
+        return;
+    }
+    for (bank = 0; bank < M7332_GOP_BANKS; bank++) {
+        for (win = 0; win < M7332_GOP_WINS; win++) {
+            m7332_gop_update(s, bank, win);
+        }
+    }
+}
+
+static const MemoryRegionOps m7332_gop_riu_ops = {
+    .read = m7332_gop_riu_read,
+    .write = m7332_gop_riu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+/* The primary GOP window's surface address, when the guest has programmed a
+ * usable one.  Falls back to the RAM window the fbdev module registers. */
+static uint32_t m7332_gop_primary_addr(M7332Machine *s)
+{
+    uint32_t addr = s->gop_addr[0][0];
+
+    if (s->gop_enable[0][0] && addr >= M7332_RAM_BASE &&
+        addr + M7332_FB_SIZE <= M7332_RAM_BASE + M7332_RAM_SIZE) {
+        return addr;
+    }
+    return M7332_FB_PHYS;
+}
+
 /* Periodically compare the guest's framebuffer against a shadow copy and
  * write a PPM whenever it changes. Set M7332_FB_CAPTURE in the host
  * environment to enable it; without that variable the timer is a no-op. */
@@ -174,8 +299,9 @@ static void m7332_fb_capture(void *opaque)
     M7332Machine *s = M7332_MACHINE(opaque);
     const char *path = getenv("M7332_FB_CAPTURE");
     g_autofree uint8_t *buf = g_malloc(M7332_FB_SIZE);
+    uint32_t fb_phys = m7332_gop_primary_addr(s);
 
-    cpu_physical_memory_read(M7332_FB_PHYS, buf, M7332_FB_SIZE);
+    cpu_physical_memory_read(fb_phys, buf, M7332_FB_SIZE);
     if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
         memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
         if (path && *path) {
@@ -242,7 +368,16 @@ static void m7332_init(MachineState *machine)
         vmstate_register_ram_global(bank);
         memory_region_add_subregion(memory, m7332_dram[i].base, bank);
     }
-    create_unimplemented_device("m7332.riu", M7332_RIU_BASE, M7332_RIU_SIZE);
+    /* Model the GOP window block; leave the rest of the RIU unimplemented. */
+    create_unimplemented_device("m7332.riu.low", M7332_RIU_BASE,
+                                M7332_GOP_RIU_BASE - M7332_RIU_BASE);
+    create_unimplemented_device("m7332.riu.high",
+                                M7332_GOP_RIU_BASE + M7332_GOP_RIU_SIZE,
+                                M7332_RIU_BASE + M7332_RIU_SIZE -
+                                (M7332_GOP_RIU_BASE + M7332_GOP_RIU_SIZE));
+    memory_region_init_io(&s->gop_riu, OBJECT(machine), &m7332_gop_riu_ops, s,
+                          "m7332.gop_riu", M7332_GOP_RIU_SIZE);
+    memory_region_add_subregion(memory, M7332_GOP_RIU_BASE, &s->gop_riu);
 
     /* Addresses outside the modelled RAM banks and the RIU must still
      * respond: a real MStar chip decodes most of its 4 GiB space, and a
@@ -251,8 +386,16 @@ static void m7332_init(MachineState *machine)
      * devices so reads return zero and drivers fail gracefully instead. */
     create_unimplemented_device("m7332.low", 0x00000000, M7332_RAM_BASE);
     create_unimplemented_device("m7332.chip_top", 0x1e000000, 0x01000000);
-    create_unimplemented_device("m7332.high", M7332_RAM_BASE + M7332_RAM_SIZE,
-                                0x100000000ULL - (M7332_RAM_BASE + M7332_RAM_SIZE));
+    create_unimplemented_device("m7332.high1", M7332_RAM_BASE + M7332_RAM_SIZE,
+                                M7332_FB_PHYS - (M7332_RAM_BASE + M7332_RAM_SIZE));
+
+    /* Framebuffer RAM outside the kernel's memory bank: see M7332_FB_PHYS. */
+    memory_region_init_ram_nomigrate(&s->fb_ram, OBJECT(machine), "m7332.fbram",
+                                     M7332_FB_RAM_SIZE, &error_fatal);
+    vmstate_register_ram_global(&s->fb_ram);
+    memory_region_add_subregion(memory, M7332_FB_PHYS, &s->fb_ram);
+    create_unimplemented_device("m7332.high2", M7332_FB_PHYS + M7332_FB_RAM_SIZE,
+                                0x100000000ULL - (M7332_FB_PHYS + M7332_FB_RAM_SIZE));
 
     s->fb_shadow = g_malloc0(M7332_FB_SIZE);
     timer_init_ms(&s->fb_timer, QEMU_CLOCK_VIRTUAL, m7332_fb_capture, s);

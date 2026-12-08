@@ -21,6 +21,10 @@ IMPLEMENTED = {
     "MI_OSD_WindowGetSurface", "MI_OSD_LayerApplyConfig",
     "MI_OSD_BeginDraw", "MI_OSD_EndDraw", "MI_OSD_WaitRenderDone",
     "MI_OSD_DisableBootLogo", "MI_OSD_SetDebugLevel",
+    "MI_OSD_Init", "MI_OSD_SurfaceSetConstAlpha",
+    "MI_OSD_SurfaceEnableColorKey", "MI_OSD_SurfaceDisableColorKey",
+    "MI_OSD_SurfaceSetColorKey", "MI_OSD_SurfaceSetPalette",
+    "MI_OSD_SurfaceFlush", "MI_OSD_DrawLine", "MI_OSD_DrawOval",
 }
 
 
@@ -47,7 +51,12 @@ def main():
         for name in names:
             out.write(
                 f"\t.global {name}\n\t.type {name}, %function\n"
-                f"{name}:\n\tmov r0, #0\n\tbx lr\n\t.size {name}, .-{name}\n")
+                f"{name}:\n\tpush {{r0-r3, r4, lr}}\n"
+                f"\tadr r0, .Lname_{name}\n\tbl soft_osd_stub_log\n"
+                f"\tpop {{r0-r3, r4, lr}}\n\tmov r0, #0\n\tbx lr\n"
+                f".Lname_{name}:\n\t.asciz \"{name}\"\n\t.align 2\n"
+                f"\t.size {name}, .-{name}\n")
+        out.write('\t.section .note.GNU-stack,"",%progbits\n')
     print(f"{len(names)} stubs -> {sys.argv[2]}")
 
 
