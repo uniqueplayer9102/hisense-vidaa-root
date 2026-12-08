@@ -1,9 +1,9 @@
 /* Software MI OSD for the VIDAA emulator.
  *
- * The vendor DirectFB MStar graphics driver draws through the MI OSD API
- * instead of writing the framebuffer. This implements the drawing path in
- * userspace on top of /dev/fb0 so the pixels become visible to the host
- * capture. All other MI_OSD_* entry points are satisfied by stubs.S.
+ * The vendor DirectFB MStar graphics driver draws through the MI OSD API.
+ * AP-owned physical surfaces must alias their framebuffer allocation: the
+ * primary plane presents with FBIOPAN_DISPLAY, not an MI OSD window flip.
+ * Other MI_OSD_* entry points are satisfied by stubs.S.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +24,7 @@
 
 struct surface {
     int used;
+    int owns_mem;
     MI_U32 width, height, pitch;
     MI_OSD_ColorFormat_e format;
     MI_U8 *mem;
@@ -51,6 +52,7 @@ static MI_HANDLE last_surface;
 
 static MI_U8 *fb_mem;
 static MI_U32 fb_width, fb_height, fb_pitch, fb_size;
+static MI_PHY fb_phys;
 
 static void fb_setup(void)
 {
@@ -74,6 +76,7 @@ static void fb_setup(void)
     fb_height = var.yres;
     fb_pitch = fix.line_length;
     fb_size = fix.smem_len;
+    fb_phys = fix.smem_start;
     fb_mem = mmap(NULL, fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (fb_mem == MAP_FAILED)
         fb_mem = NULL;
@@ -118,6 +121,8 @@ MI_RESULT MI_OSD_SurfaceCreate(const MI_OSD_SurfaceInfo_t *info,
 {
     int i;
 
+    if (!info || !handle || !info->u32Width || !info->u32Height)
+        return MI_ERR_INVALID_PARAMETER;
     fb_setup();
     for (i = 0; i < MAX_SURFACES; i++) {
         if (!surfaces[i].used)
@@ -131,12 +136,36 @@ MI_RESULT MI_OSD_SurfaceCreate(const MI_OSD_SurfaceInfo_t *info,
     surfaces[i].height = info->u32Height;
     surfaces[i].pitch = info->u32Pitch ? info->u32Pitch : info->u32Width * 4;
     surfaces[i].format = info->eColorFormat;
-    surfaces[i].mem = calloc(1, surfaces[i].pitch * surfaces[i].height);
+    {
+        unsigned long long size = (unsigned long long)surfaces[i].pitch *
+                                  surfaces[i].height;
+        unsigned long long offset = info->phyAddr - fb_phys;
+
+        if (!size || size > 0xffffffffULL) {
+            memset(&surfaces[i], 0, sizeof(surfaces[i]));
+            return MI_ERR_INVALID_PARAMETER;
+        }
+        if (info->eMemoryType == E_MI_OSD_MEMORY_PHY_OS && fb_mem &&
+            info->phyAddr >= fb_phys && offset <= fb_size &&
+            size <= fb_size - offset) {
+            surfaces[i].mem = fb_mem + offset;
+        } else {
+            surfaces[i].mem = calloc(1, (size_t)size);
+            surfaces[i].owns_mem = 1;
+        }
+        if (!surfaces[i].mem) {
+            memset(&surfaces[i], 0, sizeof(surfaces[i]));
+            return MI_ERR_RESOURCES;
+        }
+    }
     *handle = i + 1;
     last_surface = *handle;
     fprintf(stderr, "SOFTOSD: SurfaceCreate %ux%u pitch %u fmt %d -> %d\n",
             surfaces[i].width, surfaces[i].height, surfaces[i].pitch,
-            surfaces[i].format, *handle);
+             surfaces[i].format, *handle);
+    fprintf(stderr, "SOFTOSD: surface %d type %d phys %llx backing %s\n",
+            *handle, info->eMemoryType, (unsigned long long)info->phyAddr,
+            surfaces[i].owns_mem ? "heap" : "fb0");
     return MI_OK;
 }
 
@@ -146,7 +175,8 @@ MI_RESULT MI_OSD_SurfaceDestroy(MI_HANDLE h)
 
     if (!s)
         return MI_ERR_INVALID_HANDLE;
-    free(s->mem);
+    if (s->owns_mem)
+        free(s->mem);
     memset(s, 0, sizeof(*s));
     return MI_OK;
 }
@@ -175,6 +205,9 @@ MI_RESULT MI_OSD_FillRect(MI_HANDLE h, const MI_OSD_RectAttr_t *attr,
     (void)job;
     if (!s || !attr)
         return MI_ERR_INVALID_HANDLE;
+    fprintf(stderr, "SOFTOSD: FillRect surface %d rect %u,%u %ux%u\n",
+            h, attr->stDstRect.u32X, attr->stDstRect.u32Y,
+            attr->stDstRect.u32Width, attr->stDstRect.u32Height);
     fill_rect(s->mem, s->pitch, s->width, s->height, attr->stDstRect,
               color_to_pixel(&attr->stStartColor));
     return MI_OK;
