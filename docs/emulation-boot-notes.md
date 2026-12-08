@@ -268,20 +268,24 @@ the framebuffer. Two more issues were fixed:
   `SetCooperativeLevel(DFSCL_EXCLUSIVE)` before `CreateSurface()` avoids it.
 
 After those, a small DirectFB test app reports `OK` for every `SetColor`,
-`FillRectangle` and `Flip`, and DirectFB pans between its two buffers. The
-captured framebuffer still stays black: the vendor layer flip is handed to the
-MStar display hardware, so drawn pixels never reach the framebuffer memory that
-QEMU can observe. Emulating the GOP flip/OSD path is the remaining step.
+`FillRectangle` and `Flip`, and DirectFB pans between its two buffers.
 
-`fakemi/soft_osd.c` implements the MI OSD drawing path in userspace as an
-experiment (surface create/clear/fill/bitblit, window and layer handles,
-flips), with the remaining `MI_OSD_*` entry points stubbed in generated
-assembly. It loads and intercepts calls, but the primary layer never calls
-the OSD present functions: the vendor `mstar_mi` driver writes the GOP
-registers directly through `/dev/mem` for the primary plane, and only uses MI
-OSD for the cursor. Making the UI visible therefore needs GOP register
-emulation in the QEMU board, using the published `mhal_graphic.c`/
-`mhal_gflip.c` HAL and `systems/devmem/devmem.c` as reference.
+`fakemi/soft_osd.c` implements the MI OSD drawing path in userspace
+(surface create/clear/fill/bitblit, window and layer handles, flips), with the
+remaining `MI_OSD_*` entry points stubbed in generated assembly. The key
+missing piece was that `MI_OSD_SurfaceCreate` ignored the physical address
+DirectFB passes and allocated detached heap memory. For AP-owned physical
+surfaces inside the framebuffer range it now aliases the `/dev/fb0` mapping
+(with bounds and ownership checks), and the primary plane presents through
+`FBIOPAN_DISPLAY`.
+
+With that fix the DirectFB test app produces real output in the captured
+framebuffer: eight 240x1080 colour bars, i.e. 1920x1080 with 8 colours of
+259200 pixels each (verified capture SHA-256
+`4218efa5ce1a24bee149651fec4587bc31953210d0c8a4ae8fb367fbaf4df5bc`).
+`scripts/vidaa-qemu/SOFTOSD-RESULT.md` and `repro-softosd.sh` record this.
+The full VIDAA UI still does not paint: it creates OSD surfaces but never
+issues fills, so it is blocked earlier in its own startup.
 Reading it turned the bring-up into a sequence of specific driver contracts:
 
 - `FBIOGET_DFB_RESERVED` must report non-zero, or DirectFB closes the fb.
