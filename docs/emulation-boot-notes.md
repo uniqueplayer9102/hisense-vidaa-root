@@ -272,6 +272,16 @@ After those, a small DirectFB test app reports `OK` for every `SetColor`,
 captured framebuffer still stays black: the vendor layer flip is handed to the
 MStar display hardware, so drawn pixels never reach the framebuffer memory that
 QEMU can observe. Emulating the GOP flip/OSD path is the remaining step.
+
+`fakemi/soft_osd.c` implements the MI OSD drawing path in userspace as an
+experiment (surface create/clear/fill/bitblit, window and layer handles,
+flips), with the remaining `MI_OSD_*` entry points stubbed in generated
+assembly. It loads and intercepts calls, but the primary layer never calls
+the OSD present functions: the vendor `mstar_mi` driver writes the GOP
+registers directly through `/dev/mem` for the primary plane, and only uses MI
+OSD for the cursor. Making the UI visible therefore needs GOP register
+emulation in the QEMU board, using the published `mhal_graphic.c`/
+`mhal_gflip.c` HAL and `systems/devmem/devmem.c` as reference.
 Reading it turned the bring-up into a sequence of specific driver contracts:
 
 - `FBIOGET_DFB_RESERVED` must report non-zero, or DirectFB closes the fb.
