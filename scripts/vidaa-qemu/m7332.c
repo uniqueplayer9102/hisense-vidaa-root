@@ -28,7 +28,7 @@
 OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 
 #define M7332_RAM_BASE      0x20200000
-#define M7332_RAM_SIZE      (500 * MiB)
+#define M7332_RAM_SIZE      (3072 * MiB)
 #define M7332_ATAGS_OFFSET  0x100
 #define M7332_DTB           0x23000000
 #define M7332_CMDLINE_SIZE  1024
@@ -53,13 +53,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 #define M7332_FB_FRAMES     2
 #define M7332_FB_SIZE       (M7332_FB_WIDTH * M7332_FB_HEIGHT * 4 * M7332_FB_FRAMES)
 
+/* One large bank: the stock kernel can address it and the initrd (which can
+ * hold the whole TV rootfs) has to fit inside the primary bank. */
 static const struct {
     uint32_t base;
     uint32_t size;
 } m7332_dram[] = {
     { M7332_RAM_BASE, M7332_RAM_SIZE },
-    { 0x4dc00000, 138 * MiB },
-    { 0xb2a00000, 726 * MiB },
 };
 
 struct M7332Machine {
@@ -78,11 +78,17 @@ static void m7332_load_atags(const struct arm_boot_info *info)
         ? g_strdup_printf(" initrd=0x%" HWADDR_PRIx ",%" HWADDR_PRIu,
                           info->initrd_start, info->initrd_size)
         : g_strdup("");
-    g_autofree char *cmdline = g_strdup_printf(
-        "LX_MEM=0x%x LX_MEM2=0x%x,0x%x LX_MEM3=0x%x,0x%x%s %s",
-        m7332_dram[0].size, m7332_dram[1].base, m7332_dram[1].size,
-        m7332_dram[2].base, m7332_dram[2].size, initrd,
-        options && *options ? options : "console=ttyS0,115200");
+    GString *mem = g_string_new(NULL);
+    g_autofree char *cmdline;
+    unsigned b;
+
+    g_string_append_printf(mem, "LX_MEM=0x%x", m7332_dram[0].size);
+    for (b = 1; b < ARRAY_SIZE(m7332_dram); b++)
+        g_string_append_printf(mem, " LX_MEM%u=0x%x,0x%x", b + 1,
+                               m7332_dram[b].base, m7332_dram[b].size);
+    cmdline = g_strdup_printf("%s%s %s", mem->str, initrd,
+                              options && *options ? options : "console=ttyS0,115200");
+    g_string_free(mem, TRUE);
     uint32_t tags[5 + 4 * ARRAY_SIZE(m7332_dram) + 2 +
                   M7332_CMDLINE_SIZE / 4 + 2] = {
         cpu_to_le32(5), cpu_to_le32(0x54410001), /* ATAG_CORE */
@@ -217,7 +223,8 @@ static void m7332_init(MachineState *machine)
         exit(EXIT_FAILURE);
     }
     if (machine->ram_size != M7332_RAM_SIZE) {
-        error_report("m7332 models the 500 MiB primary DRAM bank; use -m 500M");
+        error_report("m7332 models a %" PRIu64 " MiB primary DRAM bank; use -m %" PRIu64 "M",
+                     (uint64_t)M7332_RAM_SIZE / MiB, (uint64_t)M7332_RAM_SIZE / MiB);
         exit(EXIT_FAILURE);
     }
 
@@ -244,9 +251,8 @@ static void m7332_init(MachineState *machine)
      * devices so reads return zero and drivers fail gracefully instead. */
     create_unimplemented_device("m7332.low", 0x00000000, M7332_RAM_BASE);
     create_unimplemented_device("m7332.chip_top", 0x1e000000, 0x01000000);
-    create_unimplemented_device("m7332.gap1", 0x3f600000, 0x4dc00000 - 0x3f600000);
-    create_unimplemented_device("m7332.gap2", 0x56600000, 0xb2a00000 - 0x56600000);
-    create_unimplemented_device("m7332.gap3", 0xe0000000, 0x100000000ULL - 0xe0000000);
+    create_unimplemented_device("m7332.high", M7332_RAM_BASE + M7332_RAM_SIZE,
+                                0x100000000ULL - (M7332_RAM_BASE + M7332_RAM_SIZE));
 
     s->fb_shadow = g_malloc0(M7332_FB_SIZE);
     timer_init_ms(&s->fb_timer, QEMU_CLOCK_VIRTUAL, m7332_fb_capture, s);
