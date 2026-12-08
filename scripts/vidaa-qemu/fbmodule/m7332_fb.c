@@ -104,6 +104,12 @@ static int m7332_fb_check_var(struct fb_var_screeninfo *var,
     pr_info("m7332fb%d: check_var %ux%u virt %ux%u bpp %u activate %u\n",
             info->node, var->xres, var->yres, var->xres_virtual,
             var->yres_virtual, var->bits_per_pixel, var->activate);
+    /* The backing memory is a fixed 1920x1080x32 double buffer. */
+    if (var->xres != FB_XRES || var->yres != FB_YRES ||
+        var->bits_per_pixel != FB_BPP || var->xres_virtual < FB_XRES ||
+        var->yres_virtual < FB_YRES ||
+        var->yres_virtual > FB_YRES * FB_FRAMES_PER_DEV)
+        return -EINVAL;
     return 0;
 }
 
@@ -123,9 +129,24 @@ static int m7332_fb_pan_display(struct fb_var_screeninfo *var,
     pr_info("m7332fb%d: pan yoffset %u offset %lu\n", info->node,
             var->yoffset, offset);
     /* The host capture reads the first frame. When DirectFB flips to its
-     * back buffer, copy that buffer to the front so the capture follows. */
-    if (offset && offset + visible <= info->fix.smem_len)
-        memmove(info->screen_base, info->screen_base + offset, visible);
+     * back buffer, copy that buffer to the front so the capture follows.
+     * screen_base is __iomem, so go through a small bounce buffer. */
+    if (offset && offset + visible <= info->fix.smem_len) {
+        const size_t chunk = 8192;
+        void *tmp = kmalloc(chunk, GFP_KERNEL);
+        unsigned long done = 0;
+
+        if (!tmp)
+            return -ENOMEM;
+        while (done < visible) {
+            size_t n = min(chunk, visible - done);
+
+            memcpy_fromio(tmp, info->screen_base + offset + done, n);
+            memcpy_toio(info->screen_base + done, tmp, n);
+            done += n;
+        }
+        kfree(tmp);
+    }
     return 0;
 }
 
@@ -209,7 +230,7 @@ static int m7332_register_one(unsigned index)
     info->var.xres = FB_XRES;
     info->var.yres = FB_YRES;
     info->var.xres_virtual = FB_XRES;
-    info->var.yres_virtual = FB_YRES;
+    info->var.yres_virtual = FB_YRES * FB_FRAMES_PER_DEV;
     info->var.bits_per_pixel = FB_BPP;
     info->var.pixclock = 10000;
     info->var.hsync_len = 1;
@@ -243,11 +264,13 @@ static int m7332_register_one(unsigned index)
     info->screen_size = FB_DEV_SIZE;
 
     if (fb_alloc_cmap(&info->cmap, 16, 0) < 0) {
+        iounmap(dev->mem);
         framebuffer_release(info);
         return -ENOMEM;
     }
     if (register_framebuffer(info) < 0) {
         fb_dealloc_cmap(&info->cmap);
+        iounmap(dev->mem);
         framebuffer_release(info);
         return -EINVAL;
     }
@@ -282,8 +305,12 @@ static int __init m7332_fb_init(void)
         int ret = m7332_register_one(i);
 
         if (ret) {
-            while (i--)
+            while (i--) {
                 unregister_framebuffer(m7332_devs[i].info);
+                fb_dealloc_cmap(&m7332_devs[i].info->cmap);
+                iounmap(m7332_devs[i].mem);
+                framebuffer_release(m7332_devs[i].info);
+            }
             return ret;
         }
         m7332_fill_pattern(i);
@@ -300,6 +327,7 @@ static void __exit m7332_fb_exit(void)
             continue;
         unregister_framebuffer(m7332_devs[i].info);
         fb_dealloc_cmap(&m7332_devs[i].info->cmap);
+        iounmap(m7332_devs[i].mem);
         framebuffer_release(m7332_devs[i].info);
     }
 }

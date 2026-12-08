@@ -62,7 +62,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 /* The MStar GOP window registers live in the RIU at word index 0x20200
  * (mhal_graphic_reg.h: GOP_REG_DIRECT_BASE) plus 0x200000 for the RIU mapping.
  * Only this 64 KiB slice is modelled; the rest of the RIU stays unimplemented. */
-#define M7332_GOP_RIU_BASE  (M7332_RIU_BASE + 0x240000)
+/* RIU_MAP is pm_base + 0x200000 and RIU is a u16 pointer, so
+ * GOP_REG(0, 0) = 0x200000 + 2 * 0x20200 = 0x240400. */
+#define M7332_GOP_RIU_BASE  (M7332_RIU_BASE + 0x240400)
 #define M7332_GOP_RIU_SIZE  0x10000
 #define M7332_GOP_BANK_STRIDE 0x600   /* GOP_2G/1G/... bank offsets, in bytes */
 #define M7332_GOP_WIN_STRIDE  0x80
@@ -283,9 +285,10 @@ static const MemoryRegionOps m7332_gop_riu_ops = {
 static uint32_t m7332_gop_primary_addr(M7332Machine *s)
 {
     uint32_t addr = s->gop_addr[0][0];
+    uint64_t end = (uint64_t)addr + M7332_FB_SIZE;
 
     if (s->gop_enable[0][0] && addr >= M7332_RAM_BASE &&
-        addr + M7332_FB_SIZE <= M7332_RAM_BASE + M7332_RAM_SIZE) {
+        end <= (uint64_t)M7332_RAM_BASE + M7332_RAM_SIZE) {
         return addr;
     }
     return M7332_FB_PHYS;
@@ -298,22 +301,25 @@ static void m7332_fb_capture(void *opaque)
 {
     M7332Machine *s = M7332_MACHINE(opaque);
     const char *path = getenv("M7332_FB_CAPTURE");
-    g_autofree uint8_t *buf = g_malloc(M7332_FB_SIZE);
-    uint32_t fb_phys = m7332_gop_primary_addr(s);
+    const char *path_all = getenv("M7332_FB_CAPTURE_ALL");
 
-    cpu_physical_memory_read(fb_phys, buf, M7332_FB_SIZE);
-    if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
-        memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
-        if (path && *path) {
+    if (path && *path) {
+        g_autofree uint8_t *buf = g_malloc(M7332_FB_SIZE);
+        uint32_t fb_phys = m7332_gop_primary_addr(s);
+
+        cpu_physical_memory_read(fb_phys, buf, M7332_FB_SIZE);
+        if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
             static unsigned counter;
-            size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT * M7332_FB_FRAMES;
+            size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT *
+                            M7332_FB_FRAMES;
             g_autofree uint8_t *rgb = g_malloc(pixels * 3);
-            g_autofree char *name = getenv("M7332_FB_CAPTURE_ALL")
+            g_autofree char *name = path_all
                 ? g_strdup_printf("%s-%04u.ppm", path, counter++)
                 : g_strdup(path);
             size_t i;
             FILE *f;
 
+            memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
             for (i = 0; i < pixels; i++) {
                 const uint8_t *p = buf + i * 4;
                 rgb[i * 3 + 0] = p[2];
@@ -332,7 +338,7 @@ static void m7332_fb_capture(void *opaque)
     }
 
     timer_mod(&s->fb_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
-              (getenv("M7332_FB_CAPTURE_ALL") ? 100 : 500));
+              (path_all ? 100 : 500));
 }
 
 static void m7332_init(MachineState *machine)
@@ -384,8 +390,10 @@ static void m7332_init(MachineState *machine)
      * guest access to an unmapped address raises an external abort that
      * shows up as SIGBUS in userspace. Map the gaps as unimplemented
      * devices so reads return zero and drivers fail gracefully instead. */
-    create_unimplemented_device("m7332.low", 0x00000000, M7332_RAM_BASE);
+    create_unimplemented_device("m7332.low", 0x00000000, 0x1e000000);
     create_unimplemented_device("m7332.chip_top", 0x1e000000, 0x01000000);
+    create_unimplemented_device("m7332.boot", 0x20000000,
+                                M7332_RAM_BASE - 0x20000000);
     create_unimplemented_device("m7332.high1", M7332_RAM_BASE + M7332_RAM_SIZE,
                                 M7332_FB_PHYS - (M7332_RAM_BASE + M7332_RAM_SIZE));
 
