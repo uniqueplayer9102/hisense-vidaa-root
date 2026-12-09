@@ -70,9 +70,19 @@ for f in "$tree"/basic/lib/lib*.so.*.*; do
     [ -e "$soname" ] || ln -s "$(basename "$f")" "$soname"
 done
 
-# Mount targets that normally come from eMMC partitions.
-for spec in '435457 245760 /vendor/lib' '681217 194560 /application' '1144065 40960 /config'; do
-    set -- $spec; start=$1; sectors=$2; dest=$3
+# Mount targets that normally come from eMMC partitions. p21 has libmi_mw,
+# p37 /usr/local (start-hisense.sh, systemserver, boot_animation, tvmain),
+# p38 /opt (hisenseUI). Set APPS=1 to also include p41 (/APPS web assets);
+# it is large and pushes the initrd to roughly 1.1 GiB.
+parts='435457 245760 /vendor/lib
+681217 194560 /application
+1144065 40960 /config
+353537 81920 /vendor/lib/utopia
+1671427 491520 /usr/local
+2162947 1331200 /opt'
+[ "${APPS:-0}" = 1 ] && parts="$parts
+4497667 1228800 /APPS"
+printf '%s\n' "$parts" | while read -r start sectors dest; do
     lo=$(losetup -f --show -o $((start * 512)) --sizelimit $((sectors * 512)) "$image")
     m=$(mktemp -d /root/m7332-part.XXXXXX)
     mount -o ro "$lo" "$m"
