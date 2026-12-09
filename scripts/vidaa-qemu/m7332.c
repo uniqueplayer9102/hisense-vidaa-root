@@ -74,22 +74,34 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
 #define M7332_GOP_BANKS       5
 #define M7332_GOP_WINS        2
 
-/* One large bank: the stock kernel can address it and the initrd (which can
- * hold the whole TV rootfs) has to fit inside the primary bank. */
-static const struct {
+/* One contiguous QEMU RAM allocation at M7332_RAM_BASE (default 3 GiB so the
+ * full UI initrd fits, or smaller such as -m 500M for run-stock.sh). When
+ * machine->ram_size extends past the 32 MiB MIU0 framebuffer window at
+ * 0x58000000-0x59ffffff, advertise two split banks in ATAG_MEM / LX_MEM / DT
+ * so MStar's /dev/malloc (mpool_io_remap_range) sees !pfn_valid(pfn) on the
+ * carveout and installs PTEs instead of faulting with SIGBUS
+ * (see IR-SIGBUS-RESULT.md). */
+#define M7332_MIN_RAM_SIZE     (256 * MiB)
+#define M7332_MIU_FB_HOLE_BASE 0x58000000
+#define M7332_MIU_FB_HOLE_SIZE (32 * MiB)
+#define M7332_MAX_DRAM_BANKS   2
+#define M7332_FB_CAPTURE_DEFAULT_MAX 256
+
+struct M7332DramBank {
     uint32_t base;
     uint32_t size;
-} m7332_dram[] = {
-    { M7332_RAM_BASE, M7332_RAM_SIZE },
 };
 
 struct M7332Machine {
     MachineState parent_obj;
     struct arm_boot_info boot_info;
-    MemoryRegion extra_ram[ARRAY_SIZE(m7332_dram) - 1];
+    struct M7332DramBank dram[M7332_MAX_DRAM_BANKS];
+    unsigned dram_banks;
     MemoryRegion fb_ram;
     QEMUTimer fb_timer;
     uint8_t *fb_shadow;
+    unsigned fb_capture_count;
+    bool fb_capture_warned;
     /* Minimal MStar GOP window model, indexed [bank][window]. */
     MemoryRegion gop_riu;
     uint8_t gop_regs[M7332_GOP_RIU_SIZE];
@@ -98,8 +110,9 @@ struct M7332Machine {
     bool gop_enable[M7332_GOP_BANKS][M7332_GOP_WINS];
 };
 
-static void m7332_load_atags(const struct arm_boot_info *info)
+static void m7332_load_atags(const M7332Machine *s)
 {
+    const struct arm_boot_info *info = &s->boot_info;
     const char *options = info->kernel_cmdline;
     /* This kernel ignores the DT's initrd properties and reads initrd= instead. */
     g_autofree char *initrd = info->initrd_size
@@ -110,14 +123,14 @@ static void m7332_load_atags(const struct arm_boot_info *info)
     g_autofree char *cmdline;
     unsigned b;
 
-    g_string_append_printf(mem, "LX_MEM=0x%x", m7332_dram[0].size);
-    for (b = 1; b < ARRAY_SIZE(m7332_dram); b++)
+    g_string_append_printf(mem, "LX_MEM=0x%x", s->dram[0].size);
+    for (b = 1; b < s->dram_banks; b++)
         g_string_append_printf(mem, " LX_MEM%u=0x%x,0x%x", b + 1,
-                               m7332_dram[b].base, m7332_dram[b].size);
+                               s->dram[b].base, s->dram[b].size);
     cmdline = g_strdup_printf("%s%s %s", mem->str, initrd,
                               options && *options ? options : "console=ttyS0,115200");
     g_string_free(mem, TRUE);
-    uint32_t tags[5 + 4 * ARRAY_SIZE(m7332_dram) + 2 +
+    uint32_t tags[5 + 4 * M7332_MAX_DRAM_BANKS + 2 +
                   M7332_CMDLINE_SIZE / 4 + 2] = {
         cpu_to_le32(5), cpu_to_le32(0x54410001), /* ATAG_CORE */
         cpu_to_le32(1), cpu_to_le32(4096), cpu_to_le32(0xff),
@@ -133,11 +146,11 @@ static void m7332_load_atags(const struct arm_boot_info *info)
     }
 
     /* This vendor kernel reads legacy tags even when r2 points to a DTB. */
-    for (i = 0; i < ARRAY_SIZE(m7332_dram); i++) {
+    for (i = 0; i < s->dram_banks; i++) {
         tags[pos++] = cpu_to_le32(4);
         tags[pos++] = cpu_to_le32(0x54410002); /* ATAG_MEM */
-        tags[pos++] = cpu_to_le32(m7332_dram[i].size);
-        tags[pos++] = cpu_to_le32(m7332_dram[i].base);
+        tags[pos++] = cpu_to_le32(s->dram[i].size);
+        tags[pos++] = cpu_to_le32(s->dram[i].base);
     }
     tags[pos++] = cpu_to_le32(words + 2);
     tags[pos++] = cpu_to_le32(0x54410009); /* ATAG_CMDLINE */
@@ -149,18 +162,25 @@ static void m7332_load_atags(const struct arm_boot_info *info)
 
 static void m7332_fixup_dtb(const struct arm_boot_info *info, void *fdt)
 {
+    const M7332Machine *s = container_of(info, M7332Machine, boot_info);
     static const char uart_compatible[] = "mstar8250-uart\0ns16550a";
     unsigned i;
 
-    /* The ARM loader replaced the original memory nodes with the first bank. */
-    for (i = 1; i < ARRAY_SIZE(m7332_dram); i++) {
-        g_autofree char *node = g_strdup_printf("/memory@%x", m7332_dram[i].base);
+    /* Shrink /memory to the first bank if the MIU hole splits RAM, then add
+     * subsequent banks as /memory@<base>. */
+    if (s->dram_banks > 1) {
+        qemu_fdt_setprop_sized_cells(fdt, "/memory", "reg",
+                                    2, (uint64_t)s->dram[0].base,
+                                    2, (uint64_t)s->dram[0].size);
+    }
+    for (i = 1; i < s->dram_banks; i++) {
+        g_autofree char *node = g_strdup_printf("/memory@%x", s->dram[i].base);
 
         qemu_fdt_add_subnode(fdt, node);
         qemu_fdt_setprop_string(fdt, node, "device_type", "memory");
         qemu_fdt_setprop_sized_cells(fdt, node, "reg",
-                                    2, (uint64_t)m7332_dram[i].base,
-                                    2, (uint64_t)m7332_dram[i].size);
+                                    2, (uint64_t)s->dram[i].base,
+                                    2, (uint64_t)s->dram[i].size);
     }
 
     /* Describe the RIU UART's spacing and access width. */
@@ -284,11 +304,12 @@ static const MemoryRegionOps m7332_gop_riu_ops = {
  * usable one.  Falls back to the RAM window the fbdev module registers. */
 static uint32_t m7332_gop_primary_addr(M7332Machine *s)
 {
+    MachineState *ms = MACHINE(s);
     uint32_t addr = s->gop_addr[0][0];
     uint64_t end = (uint64_t)addr + M7332_FB_SIZE;
 
     if (s->gop_enable[0][0] && addr >= M7332_RAM_BASE &&
-        end <= (uint64_t)M7332_RAM_BASE + M7332_RAM_SIZE) {
+        end <= (uint64_t)M7332_RAM_BASE + ms->ram_size) {
         return addr;
     }
     return M7332_FB_PHYS;
@@ -296,12 +317,23 @@ static uint32_t m7332_gop_primary_addr(M7332Machine *s)
 
 /* Periodically compare the guest's framebuffer against a shadow copy and
  * write a PPM whenever it changes. Set M7332_FB_CAPTURE in the host
- * environment to enable it; without that variable the timer is a no-op. */
+ * environment to enable it; without that variable the timer is a no-op.
+ * M7332_FB_CAPTURE_MAX sets the per-change frame cap (default 256, 0 = unlimited). */
 static void m7332_fb_capture(void *opaque)
 {
     M7332Machine *s = M7332_MACHINE(opaque);
     const char *path = getenv("M7332_FB_CAPTURE");
     const char *path_all = getenv("M7332_FB_CAPTURE_ALL");
+    const char *max_env = getenv("M7332_FB_CAPTURE_MAX");
+    unsigned long max_frames = M7332_FB_CAPTURE_DEFAULT_MAX;
+
+    if (max_env && *max_env) {
+        char *endp = NULL;
+        unsigned long parsed = strtoul(max_env, &endp, 10);
+        if (endp && *endp == '\0') {
+            max_frames = parsed;
+        }
+    }
 
     if (path && *path) {
         g_autofree uint8_t *buf = g_malloc(M7332_FB_SIZE);
@@ -309,30 +341,41 @@ static void m7332_fb_capture(void *opaque)
 
         cpu_physical_memory_read(fb_phys, buf, M7332_FB_SIZE);
         if (memcmp(buf, s->fb_shadow, M7332_FB_SIZE) != 0) {
-            static unsigned counter;
-            size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT *
-                            M7332_FB_FRAMES;
-            g_autofree uint8_t *rgb = g_malloc(pixels * 3);
-            g_autofree char *name = path_all
-                ? g_strdup_printf("%s-%04u.ppm", path, counter++)
-                : g_strdup(path);
-            size_t i;
-            FILE *f;
+            bool allow = !path_all || max_frames == 0 ||
+                         s->fb_capture_count < max_frames;
 
             memcpy(s->fb_shadow, buf, M7332_FB_SIZE);
-            for (i = 0; i < pixels; i++) {
-                const uint8_t *p = buf + i * 4;
-                rgb[i * 3 + 0] = p[2];
-                rgb[i * 3 + 1] = p[1];
-                rgb[i * 3 + 2] = p[0];
-            }
+            if (!allow) {
+                if (!s->fb_capture_warned) {
+                    warn_report("m7332 framebuffer capture reached limit (%lu frames); "
+                                "set M7332_FB_CAPTURE_MAX=0 for unlimited",
+                                max_frames);
+                    s->fb_capture_warned = true;
+                }
+            } else {
+                size_t pixels = (size_t)M7332_FB_WIDTH * M7332_FB_HEIGHT *
+                                M7332_FB_FRAMES;
+                g_autofree uint8_t *rgb = g_malloc(pixels * 3);
+                g_autofree char *name = path_all
+                    ? g_strdup_printf("%s-%04u.ppm", path, s->fb_capture_count++)
+                    : g_strdup(path);
+                size_t i;
+                FILE *f;
 
-            f = counter < 64 ? fopen(name, "wb") : NULL;
-            if (f) {
-                fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH,
-                        M7332_FB_HEIGHT * M7332_FB_FRAMES);
-                fwrite(rgb, 1, pixels * 3, f);
-                fclose(f);
+                for (i = 0; i < pixels; i++) {
+                    const uint8_t *p = buf + i * 4;
+                    rgb[i * 3 + 0] = p[2];
+                    rgb[i * 3 + 1] = p[1];
+                    rgb[i * 3 + 2] = p[0];
+                }
+
+                f = fopen(name, "wb");
+                if (f) {
+                    fprintf(f, "P6\n%d %d\n255\n", M7332_FB_WIDTH,
+                            M7332_FB_HEIGHT * M7332_FB_FRAMES);
+                    fwrite(rgb, 1, pixels * 3, f);
+                    fclose(f);
+                }
             }
         }
     }
@@ -346,6 +389,8 @@ static void m7332_init(MachineState *machine)
     M7332Machine *s = M7332_MACHINE(machine);
     MemoryRegion *memory = get_system_memory();
     unsigned cpus = machine->smp.cpus;
+    uint64_t ram_end = M7332_RAM_BASE + machine->ram_size;
+    uint64_t hole_end = M7332_MIU_FB_HOLE_BASE + M7332_MIU_FB_HOLE_SIZE;
     DeviceState *gic;
     SysBusDevice *gic_bus, *global_timer;
     unsigned i;
@@ -354,26 +399,31 @@ static void m7332_init(MachineState *machine)
         error_report("m7332 requires -kernel with the TV uImage and -dtb with its device tree");
         exit(EXIT_FAILURE);
     }
-    if (machine->ram_size != M7332_RAM_SIZE) {
-        error_report("m7332 models a %" PRIu64 " MiB primary DRAM bank; use -m %" PRIu64 "M",
-                     (uint64_t)M7332_RAM_SIZE / MiB, (uint64_t)M7332_RAM_SIZE / MiB);
+    if (machine->ram_size < M7332_MIN_RAM_SIZE ||
+        machine->ram_size > M7332_RAM_SIZE) {
+        error_report("m7332 RAM size must be between %" PRIu64 "M and %" PRIu64 "M",
+                     (uint64_t)M7332_MIN_RAM_SIZE / MiB,
+                     (uint64_t)M7332_RAM_SIZE / MiB);
         exit(EXIT_FAILURE);
     }
 
-    memory_region_add_subregion(memory, M7332_RAM_BASE, machine->ram);
-    for (i = 1; i < ARRAY_SIZE(m7332_dram); i++) {
-        g_autofree char *name = g_strdup_printf("m7332.dram.%u", i);
-        MemoryRegion *bank = &s->extra_ram[i - 1];
-
-        /* MachineState is an Object, not a DeviceState.  The migrating RAM
-         * initializer casts its owner to DeviceState; register board-owned
-         * RAM globally instead, just like the machine's primary RAM.
-         */
-        memory_region_init_ram_nomigrate(bank, OBJECT(machine), name,
-                                         m7332_dram[i].size, &error_fatal);
-        vmstate_register_ram_global(bank);
-        memory_region_add_subregion(memory, m7332_dram[i].base, bank);
+    if (ram_end <= M7332_MIU_FB_HOLE_BASE) {
+        s->dram[0].base = M7332_RAM_BASE;
+        s->dram[0].size = machine->ram_size;
+        s->dram_banks = 1;
+    } else if (ram_end <= hole_end) {
+        s->dram[0].base = M7332_RAM_BASE;
+        s->dram[0].size = M7332_MIU_FB_HOLE_BASE - M7332_RAM_BASE;
+        s->dram_banks = 1;
+    } else {
+        s->dram[0].base = M7332_RAM_BASE;
+        s->dram[0].size = M7332_MIU_FB_HOLE_BASE - M7332_RAM_BASE;
+        s->dram[1].base = hole_end;
+        s->dram[1].size = ram_end - hole_end;
+        s->dram_banks = 2;
     }
+
+    memory_region_add_subregion(memory, M7332_RAM_BASE, machine->ram);
     /* Model the GOP window block; leave the rest of the RIU unimplemented. */
     create_unimplemented_device("m7332.riu.low", M7332_RIU_BASE,
                                 M7332_GOP_RIU_BASE - M7332_RIU_BASE);
@@ -394,8 +444,8 @@ static void m7332_init(MachineState *machine)
     create_unimplemented_device("m7332.chip_top", 0x1e000000, 0x01000000);
     create_unimplemented_device("m7332.boot", 0x20000000,
                                 M7332_RAM_BASE - 0x20000000);
-    create_unimplemented_device("m7332.high1", M7332_RAM_BASE + M7332_RAM_SIZE,
-                                M7332_FB_PHYS - (M7332_RAM_BASE + M7332_RAM_SIZE));
+    create_unimplemented_device("m7332.high1", ram_end,
+                                M7332_FB_PHYS - ram_end);
 
     /* Framebuffer RAM outside the kernel's memory bank: see M7332_FB_PHYS. */
     memory_region_init_ram_nomigrate(&s->fb_ram, OBJECT(machine), "m7332.fbram",
@@ -458,10 +508,9 @@ static void m7332_init(MachineState *machine)
      */
     s->boot_info.skip_dtb_autoload = true;
     arm_load_kernel(ARM_CPU(qemu_get_cpu(0)), machine, &s->boot_info);
-    m7332_load_atags(&s->boot_info);
+    m7332_load_atags(s);
     s->boot_info.dtb_start = M7332_DTB;
-    if (arm_load_dtb(M7332_DTB, &s->boot_info,
-                     M7332_RAM_BASE + M7332_RAM_SIZE, &address_space_memory,
+    if (arm_load_dtb(M7332_DTB, &s->boot_info, ram_end, &address_space_memory,
                      machine, ARM_CPU(qemu_get_cpu(0))) < 0) {
         exit(EXIT_FAILURE);
     }

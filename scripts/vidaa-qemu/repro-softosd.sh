@@ -11,7 +11,8 @@ echo "Work directory: $work"
 ps -eo pid,args | grep '[q]emu-system-arm' || true
 cp "$here/fakemi/Makefile" "$here/fakemi/fake_mi.c" \
    "$here/fakemi/soft_osd.c" "$here/fakemi/gen_osd_stubs.py" "$work/"
-make -C "$work" >"$work/build.log" 2>&1
+make -C "$work" CROSS="${CROSS:-arm-linux-gnueabihf-}" \
+   MI_HEADER_DIR="${MI_HEADER_DIR:-/home/uni/mi_includes/mi_header}" >"$work/build.log" 2>&1
 cp -a "$tree" "$work/rootfs"
 cp "$work/libsoftosd.so" "$work/rootfs/basic/lib/libsoftosd.so"
 python3 "$here/make-initrd.py" "$work/rootfs" "$work/initrd.gz" \
