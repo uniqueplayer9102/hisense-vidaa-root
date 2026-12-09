@@ -165,3 +165,101 @@ plain boot no longer has to be wrapped in a PowerShell string.
 
 No vendor ELF, kernel module, QEMU board source, shared rootfs or eMMC dump was
 modified.
+
+---
+
+# Appendix: is the netflix SIGILL an unsupported instruction or a trap?
+
+## Ranking
+
+| | Cause | Prior | Why |
+|---|---|---:|---|
+| b | deliberate `udf`/`bkpt` from a CHECK/assert (no GPU/EGL, no DRM/TEE, missing config) | ~60% | everything else in the userland already runs on this CPU model, so the ISA baseline is fine; Chromium-derived engines (which Netflix's TV client is) compile `CHECK()` to `udf`; `hisenseUI` aborting in the same phase suggests one shared unmet precondition rather than two independent ISA faults |
+| a | ARMv8-A AArch32 instruction (`lda/stl`, `sdot/udot`, `vrint*`, crypto) the cortex-a15 cannot execute | ~30% | the dumped DTB reports four **Cortex-A53** cores (`docs/emulation-boot-notes.md:81`), so vendor modules *may* be built with `-march=armv8-a`; system libs demonstrably are not |
+| d | privileged call with no secure world (`smc` to OP-TEE, `hvc`) | ~10% | a DRM-heavy app probing the TEE on an emulator with `has_el2=false` and no OP-TEE image gets the exception delivered as SIGILL; this is neither (a) nor (b) but is fixed like (b) |
+
+The discriminators are cheap and do not need another boot if the core was kept.
+
+## Evidence that separates them
+
+| Observation | (a) unsupported instruction | (b) deliberate trap | (d) no secure world |
+|---|---|---|---|
+| `si_code` | `ILL_ILLOPC` (1) or `ILL_COPROC` (7) for VFP/NEON | `ILL_ILLTRP` (4) | usually `ILL_ILLOPC` (1) |
+| word at PC | `lda/stl/ldar/stlr/ldaex/stlex/sdot/udot/vrint*/vmaxnm/aese/sha*/crc32*`, or objdump prints `undefined` | `e7f000f0`-family (`udf`), `e1200070`-family (`bkpt`) | `e1600070`-family (`smc`), `e1400070` (`hvc`), `eret` |
+| `readelf -A` of that module | `Tag_CPU_arch: v8`, `Tag_DIV_use`, crypto/SIMD tags | v7 or v8, irrelevant | v7 or v8, irrelevant |
+| stack/`lr` | free of asserts | `lr` near `abort`/`__assert`/`CHECK` handlers | near a TEE client wrapper |
+| control run on a v8 CPU | fault disappears | fault persists at the same offset | changes shape (QEMU may abort instead) |
+
+Note on `si_code`: ARM kernels are not always that precise — `ILL_ILLOPC` is also
+what a plain undefined encoding reports — so the instruction word is the ground
+truth, and `si_code` only shortlists.
+
+## Commands
+
+```sh
+# one core (plain or .gz), no guest tools, no boot:
+python3 scripts/vidaa-qemu/tools/triage-sigill.py \
+    /path/core_sig4_pid1408_netflix.gz --rootfs /path/extracted_guest_rootfs
+
+# attributes of the module the report names (only needed if the word is unclear):
+arm-linux-gnueabihf-readelf -A <module>
+
+# exact mnemonic for a word the tool could not classify (the byte string is
+# unique enough to grep for):
+arm-linux-gnueabihf-objdump -d <module> | grep -i -m3 'f0 00 f0 e7'
+```
+
+`triage-sigill.py` prints signal, `si_code` with its meaning, per-thread
+PC/LR/SP with module+offset, the instruction word read from the module file, and
+a verdict. Exit code 2 means "the word is not a trap pattern, decode the
+mnemonic".
+
+Two supplementary sources, both cheaper than a full instrumented boot:
+
+* `echo 1 > /proc/sys/kernel/print-fatal-signals` in the guest before starting
+  the app — the kernel then logs the fatal signal with pid/comm/PC.
+* `-d int` on the QEMU command line (`-D /tmp/int.log`): the last
+  "Undefined Instruction" exception entry carries the faulting PC and PSR, which
+  confirms the core's PC when the core is truncated.
+
+## Minimal fix per branch
+
+**(a) unsupported instruction.** The instruction cannot be emulated away, so
+either the module or the CPU must change, cheapest first:
+
+1. Prefer not running that module: if the vendor shipped an ARMv7 build on the
+   same partition, use it; otherwise drop the app from autostart, since the goal
+   is a working UI, not Netflix.
+2. Otherwise raise the CPU. `m7332.c` restricts `valid_cpu_types` to
+   `cortex-a15`, so `-cpu cortex-a53` is rejected today: add
+   `ARM_CPU_TYPE_NAME("cortex-a53")` (keep a15 first) and rebuild. Expect the
+   core to come up in AArch64, which a 32-bit kernel cannot start from; the fix
+   is to clear the AArch64 state for each vCPU in `m7332_init` before realize.
+   Test by booting *anything* first — if the kernel prompt does not appear, that
+   is the EL state, not the ISA patch.
+3. Treat this as a diagnostic, not a fix: a53 also changes cache/timing and
+   errata workarounds, so keep before/after logs.
+
+**(b) deliberate trap.** Do not touch the CPU. Get the message first: the
+launchers send the app's stderr to `/dev/null`, which is why the reason is
+missing (`diagnose-uicore.sh` un-redirects it). Then satisfy exactly what the
+message names:
+
+* EGL/GLES → preload a stub `libEGL.so.1`/`libGLESv2.so` (config + context +
+  `glGetString` are usually enough), the same trick already used for `MI_OSD`.
+* DRM/TEE → see (d).
+* missing config/persistent partition → mount it (`/var/tvservice`, `/var/local`,
+  `/serialdata`, `/hidata/model` are not in the current tree).
+
+**(d) no secure world.** Stub the TEE client (`libteec`/`optee_client`, or the
+vendor's DRM TA glue) so the probe returns a plausible "not supported by this
+device" instead of trapping, or stop the app from starting. A CPU model with EL3
+would only move the failure: the `smc` would enter a monitor that does not exist.
+
+## Constraint check
+
+* "Switching the CPU to cortex-a53/a72 is the fix" — only for (a), and only
+  after `valid_cpu_types` is widened and the AArch32 boot state is handled.
+  It is a 5-line machine change, not a flag.
+* "A `udf` trap is a library/hardware precondition, not a CPU" — correct, with
+  the caveat that the precondition is as often DRM/TEE as it is EGL/GPU.
