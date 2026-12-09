@@ -19,7 +19,7 @@ python3 "$here/make-initrd.py" "$work/rootfs" "$work/initrd.gz" \
 blacklist=mstar_mci_init,ehci_hcd_init,msb250x_udc_init,mzc_driver_init,mstar_emac_drv_init_module
 status=0
 M7332_FB_CAPTURE="$work/frame.ppm" M7332_FB_CAPTURE_ALL=1 \
-timeout 85s "$qemu" -M m7332 -m 500M -smp 4 \
+timeout 85s "$qemu" -M m7332 -m 3072M -smp 4 \
     -kernel "$dump/kernel_b.bin" -dtb "$dump/dtb.bin" \
     -initrd "$work/initrd.gz" \
     -append "console=ttyS0,115200 loglevel=7 initcall_blacklist=$blacklist" \

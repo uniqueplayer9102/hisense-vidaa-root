@@ -1,9 +1,10 @@
 // Experimental stub for the MStar MI kernel interface.
-// Provides /dev/mik/sys without the real MStar hardware so the VIDAA DirectFB
+// Provides /dev/mik/* without the real MStar hardware so the VIDAA DirectFB
 // stack can get past MI_SYS_Init(). Logs all ioctl commands for analysis.
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/fs.h>
+#include <linux/sched.h>
 #include <linux/uaccess.h>
 
 static int major;
@@ -21,7 +22,27 @@ static int fake_mik_release(struct inode *inode, struct file *file)
 
 static long fake_mik_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
-    pr_info("fake_mik: ioctl cmd=0x%08x arg=0x%08lx\n", cmd, arg);
+    unsigned int n = _IOC_SIZE(cmd);
+    unsigned char buf[64];
+
+    pr_info("fake_mik: ioctl cmd=0x%08x arg=0x%08lx comm=%s pid=%d size=%u\n",
+            cmd, arg, current->comm, task_pid_nr(current), n);
+
+    if (cmd == 0xc0081204 || cmd == 0xc0081206) {
+        /* MI_DISP OpenController/GetController: hand out a handle. */
+        unsigned int h[2] = { 1, 0 };
+        if (arg && !copy_to_user((void __user *)arg, h, sizeof(h)))
+            return 0;
+        return -EFAULT;
+    }
+    if (arg && n && n <= sizeof(buf) && (_IOC_DIR(cmd) & _IOC_READ) &&
+        !copy_from_user(buf, (void __user *)arg, n)) {
+        if (cmd == 0xc0285005)
+            pr_info("fake_mik: 0xc0285005 in: %*ph\n", n, buf);
+        memset(buf, 0, n);
+        if (!copy_to_user((void __user *)arg, buf, n))
+            pr_info("fake_mik: zero-filled 0x%08x out\n", cmd);
+    }
     return 0;
 }
 

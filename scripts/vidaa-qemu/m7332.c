@@ -51,7 +51,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(M7332Machine, M7332_MACHINE)
  * Must match FB_PHYS in scripts/vidaa-qemu/fbmodule/m7332_fb.c (separate
  * compilation units, so the compiler cannot check this). */
 #define M7332_FB_PHYS       0xf0000000
-#define M7332_FB_RAM_SIZE   (64 * MiB)
+#define M7332_FB_RAM_SIZE   (128 * MiB)
 #define M7332_FB_WIDTH      1920
 #define M7332_FB_HEIGHT     1080
 /* DirectFB uses a front and a back buffer; capture both so the active one

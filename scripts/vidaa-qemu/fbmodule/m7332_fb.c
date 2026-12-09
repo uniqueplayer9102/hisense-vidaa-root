@@ -55,7 +55,7 @@ struct ms_fb_osdinfo {
 #define FB_FRAMES_PER_DEV 2
 #define FB_DEV_SIZE (FB_STRIDE * FB_YRES * FB_FRAMES_PER_DEV)
 /* fb0 = OSD/graphics plane, fb1 = the layer the VIDAA UI asks for. */
-#define FB_COUNT 2
+#define FB_COUNT 4
 #define FB_SIZE (FB_DEV_SIZE * FB_COUNT)
 
 struct m7332_fbdev {
