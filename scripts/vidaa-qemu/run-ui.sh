@@ -93,6 +93,8 @@ printf '%s\n' "$parts" | while read -r start sectors dest; do
     rmdir "$m"
 done
 
+sh "$here/prepare-model-config.sh" "$tree" "$image"
+
 # Avoid two crashes in hardware-only paths that are unrelated to DirectFB:
 #   - mik.ko registers a char device then fails, leaving a stale cdev owner
 #   - zram uses the MZC/lens hardware compressor and NULL-derefs
