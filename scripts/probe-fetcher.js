@@ -1,9 +1,9 @@
 
 /*
- * recon-fetcher.html — re-verify the 75U8QTUK "fetcher" conclusion.
+ * probe-fetcher.js — verify the basic/fetcher FaaS write surface (loaded by explorer2.html).
  *
- * The 2026-11-06 findings/04 probe used HiUtils_createRequest("fileRead" /
- * "fileWrite") and never started the basic/fetcher FaaS service. The 100U7Q
+ * Earlier probes used HiUtils_createRequest("fileRead" / "fileWrite") and never
+ * started the basic/fetcher FaaS service. The root
  * chain's write primitive is a different surface:
  *
  *   1. start basic/fetcher over wss://localhost:9888
@@ -26,7 +26,7 @@
   "use strict";
 
   var OUT = document.getElementById("out");
-  var FALLBACK_BASE = "http://" + (location.hostname || "127.0.0.1") + ":8770";
+  var FALLBACK_BASE = "http://" + (location.hostname || "127.0.0.1") + ":8765";
   var BASE = /^https?:$/.test(location.protocol) ? location.origin : FALLBACK_BASE;
   var SRC = BASE + "/recon-captures/marker.txt";
   var MARKERS = [
