@@ -95,6 +95,12 @@ done
 
 sh "$here/prepare-model-config.sh" "$tree" "$image"
 
+# Optional hook: EXTRA_SETUP=/path/script runs with the assembled tree as $1
+# just before the initrd is packed, for private diagnostics.
+if [ -n "${EXTRA_SETUP:-}" ]; then
+    sh "$EXTRA_SETUP" "$tree"
+fi
+
 # Avoid two crashes in hardware-only paths that are unrelated to DirectFB:
 #   - mik.ko registers a char device then fails, leaving a stale cdev owner
 #   - zram uses the MZC/lens hardware compressor and NULL-derefs
@@ -111,8 +117,21 @@ python3 "$here/make-initrd.py" "$tree" "$initrd"
 
 # The board is a 3 GiB M7332; the framebuffer RAM sits at 0xf0000000,
 # outside the kernel's memory bank (see M7332_FB_PHYS in m7332.c).
-exec env M7332_FB_CAPTURE="$capture" "$qemu" \
+# SERIAL_FILE redirects the guest console to a file instead of stdio, and
+# TIMEOUT bounds the boot (the guest never powers off on its own).
+set -- env M7332_FB_CAPTURE="$capture" "$qemu" \
     -M m7332 -m 3072M -smp 4 \
     -kernel "$dump/kernel_b.bin" -dtb "$dump/dtb.bin" -initrd "$initrd" \
     -append 'console=ttyS0,115200 loglevel=7 initcall_blacklist=mstar_mci_init,ehci_hcd_init,msb250x_udc_init,mzc_driver_init,mstar_emac_drv_init_module' \
-    -nic none -display none -serial stdio -monitor none -no-reboot
+    -nic none -display none -monitor none -no-reboot
+if [ -n "${SERIAL_FILE:-}" ]; then
+    set -- "$@" -serial file:"$SERIAL_FILE"
+    echo "VIDAA serial log: $SERIAL_FILE"
+else
+    set -- "$@" -serial stdio
+fi
+if [ -n "${TIMEOUT:-}" ]; then
+    echo "VIDAA boot timeout: ${TIMEOUT}s"
+    set -- timeout "$TIMEOUT" "$@"
+fi
+exec "$@"
